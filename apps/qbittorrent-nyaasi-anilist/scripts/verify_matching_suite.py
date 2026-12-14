@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.2.3" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.3.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.2.3" in html_body
+                "Nyaa.si AniList Control Center v4.3.0" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.2.3"
+                and doc_res.get("version") == "4.3.0"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.2.3" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.3.0" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),
@@ -1379,6 +1379,96 @@ def main():
     finally:
         _s409.shutdown(); _s409.server_close()
         if os.path.exists(_st423): os.remove(_st423)
+
+    # --- v4.3.0 Tests: Download Manager Tab, All qBittorrent Columns, Multi-Sort, Search & Bulk Category Scanner ---
+    _dm_state = {
+        "categories": {},
+        "torrents": [
+            {"hash": "1"*40, "name": "[Erai-raws] Show A - 01.mkv", "category": "", "state": "stoppedUP", "size": 500000000, "progress": 1.0, "added_on": 1797200001},
+            {"hash": "2"*40, "name": "[SubsPlease] Show B - 02.mkv", "category": "My Anime", "state": "downloading", "size": 600000000, "progress": 0.5, "added_on": 1797200002},
+            {"hash": "3"*40, "name": "[ToonsHub] Show C - 03.mkv", "category": "Other", "state": "error", "size": 700000000, "progress": 0.0, "added_on": 1797200003},
+        ],
+        "set_cat_batches": [],
+    }
+    class _MockQbtDmHandler(_hs.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            if self.path == "/api/v2/app/version":
+                self.send_response(200); self.end_headers(); self.wfile.write(b"v5.3.1")
+            elif self.path == "/api/v2/torrents/categories":
+                self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(_dm_state["categories"]).encode("utf-8"))
+            elif self.path.startswith("/api/v2/torrents/info"):
+                self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(_dm_state["torrents"]).encode("utf-8"))
+            else:
+                self.send_response(404); self.end_headers()
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(n).decode("utf-8", errors="replace") if n else ""
+            qs = urllib.parse.parse_qs(body)
+            if self.path == "/api/v2/torrents/createCategory":
+                cat = (qs.get("category") or [""])[0]
+                if cat: _dm_state["categories"][cat] = {"name": cat, "savePath": ""}
+                self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+                return
+            if self.path == "/api/v2/torrents/setCategory":
+                hs = [x for x in (qs.get("hashes") or [""])[0].split("|") if x]
+                cat = (qs.get("category") or [""])[0]
+                _dm_state["set_cat_batches"].append({"hashes": hs, "category": cat})
+                for t in _dm_state["torrents"]:
+                    if t["hash"] in hs:
+                        t["category"] = cat
+                self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+                return
+            self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+
+    _sdm = _hs.HTTPServer(("127.0.0.1", 0), _MockQbtDmHandler)
+    _pdm = _sdm.server_address[1]
+    _th.Thread(target=_sdm.serve_forever, daemon=True).start()
+    try:
+        dm_cli = nyaasi.QBittorrentWebAPIClient(base_url=f"http://127.0.0.1:{_pdm}", username="admin", password="")
+        res_scan = nyaasi.scan_and_categorize_all_torrents(category="My Anime", client=dm_cli)
+        v40_tests["V430_T01_bulk_scan_and_categorize_all_torrents"] = {
+            "passed": bool(
+                res_scan.get("ok") is True
+                and res_scan.get("total_scanned") == 3
+                and res_scan.get("already_categorized") == 1
+                and res_scan.get("updated_count") == 2
+                and all(t["category"] == "My Anime" for t in _dm_state["torrents"])
+                and "My Anime" in _dm_state["categories"]
+            ),
+            "result": res_scan,
+        }
+        # Verify chunking on set_category
+        chunk_cnt = dm_cli.set_category(["h" + str(i) for i in range(12)], "My Anime", chunk_size=5)
+        v40_tests["V430_T02_set_category_chunking"] = {
+            "passed": bool(chunk_cnt == 3),
+            "chunks": chunk_cnt,
+        }
+    finally:
+        _sdm.shutdown(); _sdm.server_close()
+
+    _dm_required_tokens = [
+        'data-tab="downloads"',
+        'Download Manager',
+        'id="tab-downloads"',
+        'id="dm-search"',
+        'id="dm-sort-add-col"',
+        'id="dm-multisort-mode"',
+        'categorizeAllTorrents()',
+        '/api/qbt/torrents',
+        '/api/qbt/categorize-all',
+        'infohash_v1',
+        'infohash_v2',
+        'downloaded_session',
+        'seeding_time',
+        'availability',
+        'content_path',
+    ]
+    _dm_missing = [tok for tok in _dm_required_tokens if tok not in html_body]
+    v40_tests["V430_T03_download_manager_ui_columns_multisort_search"] = {
+        "passed": len(_dm_missing) == 0,
+        "missing_tokens": _dm_missing,
+    }
 
     all_v40_ok = all(v["passed"] for v in v40_tests.values())
     report["v40_all_domains_and_gui_tests"] = {"passed": all_v40_ok, "cases": v40_tests}
