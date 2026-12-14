@@ -1,5 +1,5 @@
 // NyaasiControlCenter.cpp — Self-Contained Native Win32 + OS WebView2 Desktop Host
-// Opens the Nyaa.si AniList Control Center v4.1 in a native dark Windows desktop window
+// Opens the Nyaa.si AniList Control Center v4.2 in a native dark Windows desktop window
 // with ZERO external web browser, ZERO URL bar, ZERO browser tabs, and automatic
 // Win32 Job Object child-process cleanup.
 //
@@ -246,7 +246,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         MessageBoxW(
             nullptr,
             L"Could not locate nyaasi.py beside NyaasiControlCenter.exe or in qBittorrent's nova3\\engines folder.\n\nPlace NyaasiControlCenter.exe next to nyaasi.py and try again.",
-            L"Nyaa.si AniList Control Center v4.1",
+            L"Nyaa.si AniList Control Center v4.2",
             MB_OK | MB_ICONERROR
         );
         CoUninitialize();
@@ -256,7 +256,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     std::wstring token = RandomHexToken(16);
     std::wstring err;
     if (!LaunchBackendServer(scriptPath, token, g_targetUrl, err)) {
-        MessageBoxW(nullptr, err.c_str(), L"Nyaa.si AniList Control Center v4.1", MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, err.c_str(), L"Nyaa.si AniList Control Center v4.2", MB_OK | MB_ICONERROR);
         if (g_job) CloseHandle(g_job);
         if (g_pyProc) CloseHandle(g_pyProc);
         CoUninitialize();
@@ -284,7 +284,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     int posY = (scrH > winH) ? (scrH - winH) / 2 : 20;
 
     HWND hwnd = CreateWindowExW(
-        0, clsName, L"Nyaa.si AniList Control Center v4.1",
+        0, clsName, L"Nyaa.si AniList Control Center v4.2",
         WS_OVERLAPPEDWINDOW, posX, posY, winW, winH,
         nullptr, nullptr, hInst, nullptr
     );

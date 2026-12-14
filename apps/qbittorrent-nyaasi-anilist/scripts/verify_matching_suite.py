@@ -1031,6 +1031,135 @@ def main():
         "sample_rows": live_seq_rows[:6],
     }
 
+
+    # --- v4.2 Tests: Auto-Downloader, Canonical Slots, Optional Supersede Cleanup, Auto-Stop Seeding & WinSW ---
+    slot_a1 = nyaasi._parse_release_slot("[Erai-raws] Ao no Hako Season 2 - 10 [1080p NF WEB-DL AVC EAC3][MultiSub][0E3FA497].mkv", {"id": 189123, "torrent_ep": 10})
+    slot_a2 = nyaasi._parse_release_slot("[Erai-raws] Ao no Hako Season 2 - 10 [1080p NF WEB-DL AVC EAC3][MultiSub][303B2E4C].mkv", {"id": 189123, "torrent_ep": 10})
+    slot_hevc = nyaasi._parse_release_slot("[Erai-raws] Ao no Hako Season 2 - 10 [1080p NF WEBRip HEVC EAC3][MultiSub][022FF1DE].mkv", {"id": 189123, "torrent_ep": 10})
+    slot_rep1 = nyaasi._parse_release_slot("[ToonsHub] My Girlfriends Friend S01E10 REPACK 1080p UNCENSORED ADN WEB-DL AAC2.0 H.264 (Kanojo no Tomodachi, Multi-Subs)", {"id": 211877, "torrent_ep": 10})
+    slot_rep2 = nyaasi._parse_release_slot("[ToonsHub] My Girlfriends Friend S01E10 REPACK2 1080p UNCENSORED ADN WEB-DL AAC2.0 H.264 (Kanojo no Tomodachi, Multi-Subs)", {"id": 211877, "torrent_ep": 10})
+    v40_tests["V42_T01_canonical_release_slots_and_supersede_logic"] = {
+        "passed": bool(
+            slot_a1["slot_key"] == slot_a2["slot_key"]
+            and slot_a1["slot_key"] != slot_hevc["slot_key"]
+            and slot_rep1["slot_key"] == slot_rep2["slot_key"]
+            and slot_rep2["revision_rank"] > slot_rep1["revision_rank"]
+            and nyaasi._is_superseding_release(
+                {"name": "old", "infohash": "a"*40, "crc32": "0E3FA497", "revision_rank": 0, "pub_ts": 1000},
+                {"name": "new", "infohash": "b"*40, "crc32": "303B2E4C", "revision_rank": 0, "pub_ts": 2000},
+            )
+            and nyaasi._is_superseding_release(
+                {"name": "rep1", "infohash": "c"*40, "crc32": "", "revision_rank": 10, "pub_ts": 1000},
+                {"name": "rep2", "infohash": "d"*40, "crc32": "", "revision_rank": 20, "pub_ts": 2000},
+            )
+        ),
+        "slot_a1": slot_a1["slot_key"], "slot_hevc": slot_hevc["slot_key"], "slot_rep1": slot_rep1["slot_key"],
+    }
+
+    # Mock qBittorrent WebUI API server (tests login, v5 /stop + v4 /pause fallback, add, optional supersede OFF vs ON, stop_all_seeding)
+    import http.server as _hs
+    mock_state = {"added": [], "stopped": [], "paused": [], "tagged": [], "moved": [], "deleted": [], "use_v4_pause": False}
+    mock_torrents = [
+        {"hash": "1"*40, "name": "Seed_Uploading.mkv", "state": "uploading"},
+        {"hash": "2"*40, "name": "Seed_StalledUP.mkv", "state": "stalledUP"},
+        {"hash": "3"*40, "name": "Downloading_Active.mkv", "state": "downloading"},
+    ]
+
+    class _MockQbtHandler(_hs.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            if self.path.startswith("/api/v2/app/version"):
+                b = b"v5.3.1"
+            elif self.path.startswith("/api/v2/app/webapiVersion"):
+                b = b"2.11.4"
+            elif self.path.startswith("/api/v2/torrents/info"):
+                b = json.dumps(mock_torrents).encode("utf-8")
+            else:
+                self.send_response(404); self.end_headers(); return
+            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n).decode("utf-8", errors="replace")
+            if self.path == "/api/v2/auth/login":
+                self.send_response(200); self.send_header("Set-Cookie", "SID=mock_sid; Path=/"); self.end_headers(); self.wfile.write(b"Ok."); return
+            if self.path == "/api/v2/torrents/stop":
+                if mock_state["use_v4_pause"]:
+                    self.send_response(404); self.end_headers(); return
+                mock_state["stopped"].append(raw)
+            elif self.path == "/api/v2/torrents/pause":
+                mock_state["paused"].append(raw)
+            elif self.path == "/api/v2/torrents/add":
+                mock_state["added"].append(raw)
+            elif self.path == "/api/v2/torrents/addTags":
+                mock_state["tagged"].append(raw)
+            elif self.path == "/api/v2/torrents/setLocation":
+                mock_state["moved"].append(raw)
+            elif self.path == "/api/v2/torrents/delete":
+                mock_state["deleted"].append(raw)
+            self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+
+    _qsrv = _hs.HTTPServer(("127.0.0.1", 0), _MockQbtHandler)
+    _qport = _qsrv.server_address[1]
+    _qt = threading.Thread(target=_qsrv.serve_forever, daemon=True)
+    _qt.start()
+    try:
+        qcli = nyaasi.QBittorrentWebAPIClient(base_url=f"http://127.0.0.1:{_qport}", username="admin", password="secret")
+        conn = qcli.test_connection()
+        s_v5 = qcli.stop_all_seeding_torrents()
+        mock_state["use_v4_pause"] = True
+        s_v4 = qcli.stop_all_seeding_torrents()
+        mock_state["use_v4_pause"] = False
+        v40_tests["V42_T02_qbt_webui_stop_seeding_v5_and_v4_fallback"] = {
+            "passed": bool(
+                conn["ok"] and conn["seeding_count"] == 2
+                and s_v5["stopped_count"] == 2 and len(mock_state["stopped"]) == 1
+                and s_v4["stopped_count"] == 2 and len(mock_state["paused"]) == 1
+            ),
+            "conn": conn, "v5_stopped": s_v5["stopped_count"], "v4_paused_fallback": len(mock_state["paused"]),
+        }
+
+        # Test Optional Supersede Policy: OFF (must NOT tag/move/delete) vs ON (quarantine)
+        tmp_state = os.path.join(os.path.dirname(out_report), "test_autodl_state.json")
+        if os.path.exists(tmp_state):
+            os.remove(tmp_state)
+        old_sup_en, old_sup_pol = nyaasi.AUTODL_SUPERSEDE_ENABLED, nyaasi.AUTODL_SUPERSEDE_POLICY
+        try:
+            nyaasi.AUTODL_SUPERSEDE_ENABLED = False
+            e1 = [{"name": "[Erai-raws] Ao no Hako Season 2 - 10 [1080p NF WEB-DL AVC EAC3][MultiSub][0E3FA497].mkv", "link": "magnet:?xt=urn:btih:" + "a"*40, "pub_date": 1797200000}]
+            e2 = [{"name": "[Erai-raws] Ao no Hako Season 2 - 10 [1080p NF WEB-DL AVC EAC3][MultiSub][303B2E4C].mkv", "link": "magnet:?xt=urn:btih:" + "b"*40, "pub_date": 1797201000}]
+            e3 = [{"name": "[Erai-raws] Ao no Hako Season 2 - 10 [1080p NF WEB-DL AVC EAC3][MultiSub][DEADBEEF].mkv", "link": "magnet:?xt=urn:btih:" + "c"*40, "pub_date": 1797202000}]
+            r1 = nyaasi.run_autodl_cycle(dry_run=False, client=qcli, entries_override=e1, matcher_override=sm, state_path=tmp_state)
+            r2_off = nyaasi.run_autodl_cycle(dry_run=False, client=qcli, entries_override=e2, matcher_override=sm, state_path=tmp_state)
+            tags_when_off = len(mock_state["tagged"])
+            moves_when_off = len(mock_state["moved"])
+            nyaasi.AUTODL_SUPERSEDE_ENABLED = True
+            nyaasi.AUTODL_SUPERSEDE_POLICY = "quarantine"
+            r3_on = nyaasi.run_autodl_cycle(dry_run=False, client=qcli, entries_override=e3, matcher_override=sm, state_path=tmp_state)
+            v40_tests["V42_T03_optional_supersede_off_vs_on_quarantine"] = {
+                "passed": bool(
+                    r1["added_count"] == 1
+                    and r2_off["superseded_count"] == 1 and tags_when_off == 0 and moves_when_off == 0
+                    and r3_on["superseded_count"] == 1 and len(mock_state["tagged"]) == 1 and len(mock_state["moved"]) == 1
+                ),
+                "off_tags": tags_when_off, "on_tags": len(mock_state["tagged"]), "on_moves": len(mock_state["moved"]),
+            }
+        finally:
+            nyaasi.AUTODL_SUPERSEDE_ENABLED, nyaasi.AUTODL_SUPERSEDE_POLICY = old_sup_en, old_sup_pol
+            if os.path.exists(tmp_state):
+                os.remove(tmp_state)
+    finally:
+        _qsrv.shutdown()
+        _qsrv.server_close()
+
+    # WinSW XML generation & status check
+    wmgr = nyaasi.WinSWServiceManager(base_dir=os.path.dirname(out_report))
+    xml_out = wmgr.render_xml()
+    wst = wmgr.get_status()
+    v40_tests["V42_T04_winsw_xml_and_service_status"] = {
+        "passed": bool("<id>NyaasiAutoDownloader</id>" in xml_out and "--daemon" in xml_out and "onfailure" in xml_out and wst["ok"]),
+        "state": wst["state"], "service_name": wst["service_name"],
+    }
+
     all_v40_ok = all(v["passed"] for v in v40_tests.values())
     report["v40_all_domains_and_gui_tests"] = {"passed": all_v40_ok, "cases": v40_tests}
 

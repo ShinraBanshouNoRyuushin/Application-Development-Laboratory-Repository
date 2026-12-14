@@ -132,20 +132,25 @@ try {
         Start-Sleep -Seconds 9
         Capture-Screen (Join-Path $OutDir "07_gui_overview.png")
 
-        # Click Search & Display tab in left sidebar (~x=110, y=155)
+        # Click Auto-DL & WinSW tab in left sidebar (~x=110, y=155)
         [Win32Helper]::LeftClick(110, 155)
         Start-Sleep -Seconds 2
-        Capture-Screen (Join-Path $OutDir "08_gui_search_settings.png")
+        Capture-Screen (Join-Path $OutDir "08_gui_autodl_winsw.png")
 
-        # Click Title Tester & Doctor tab (~x=110, y=340)
-        [Win32Helper]::LeftClick(110, 340)
+        # Click Search & Display tab (~x=110, y=195)
+        [Win32Helper]::LeftClick(110, 195)
         Start-Sleep -Seconds 2
-        Capture-Screen (Join-Path $OutDir "09_gui_tester_doctor.png")
+        Capture-Screen (Join-Path $OutDir "09_gui_search_settings.png")
 
-        # Click Centralized Logs tab (~x=110, y=380)
+        # Click Title Tester & Doctor tab (~x=110, y=380)
         [Win32Helper]::LeftClick(110, 380)
         Start-Sleep -Seconds 2
-        Capture-Screen (Join-Path $OutDir "10_gui_centralized_logs.png")
+        Capture-Screen (Join-Path $OutDir "10_gui_tester_doctor.png")
+
+        # Click Centralized Logs tab (~x=110, y=420)
+        [Win32Helper]::LeftClick(110, 420)
+        Start-Sleep -Seconds 2
+        Capture-Screen (Join-Path $OutDir "11_gui_centralized_logs.png")
 
         & taskkill /F /T /IM NyaasiControlCenter.exe 2>$null | Out-Null
         Start-Sleep -Seconds 2

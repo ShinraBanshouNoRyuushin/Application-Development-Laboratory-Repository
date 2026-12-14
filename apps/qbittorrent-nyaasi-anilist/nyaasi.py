@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-#VERSION: 4.1
+#VERSION: 4.2
 #AUTHORS: Joost Bremmer (toost.b@gmail.com)
 #
 #  This program is free software: you can redistribute it and/or modify
@@ -270,6 +270,63 @@ ANILIST_CACHE_LOCK = True
 # Automatically redact Bearer tokens and OAuth secrets from nyaasi_plugin.log at all log levels.
 LOG_REDACT_SECRETS = True
 
+# --- Domain 5: Zero-Future-Error Auto-Downloader, Optional Supersede Cleanup, Auto-Stop Seeding & WinSW Service ---
+
+# Enable background AniList Auto-Downloader polling loop when running in --daemon / WinSW service mode.
+AUTODL_ENABLED = False
+
+# Nyaa.si search query scanned by the background Auto-Downloader.
+AUTODL_QUERY = "erai-raws | subsplease | toonshub | varyg 1080p -batch"
+
+# Seconds between background Auto-Downloader Nyaa.si poll cycles.
+AUTODL_POLL_INTERVAL_SEC = 600
+
+# Optional holdback delay (seconds) after upload before grabbing (e.g. 900 = 15 min skips rapid re-uploads).
+AUTODL_GRAB_DELAY_SEC = 0
+
+# Rolling Nyaa.si UTC lookback window (hours) scanned per poll cycle.
+AUTODL_LOOKBACK_HOURS = 48
+
+# qBittorrent WebUI API base URL.
+AUTODL_QBT_URL = "http://127.0.0.1:8080"
+
+# qBittorrent WebUI username (leave empty if localhost authentication bypass is enabled in qBittorrent).
+AUTODL_QBT_USERNAME = "admin"
+
+# qBittorrent WebUI password (stored DPAPI-encrypted on Windows; never written to logs).
+AUTODL_QBT_PASSWORD = ""
+
+# Target qBittorrent category assigned to auto-downloaded torrents.
+AUTODL_QBT_CATEGORY = "Anime"
+
+# Optional custom save path passed to qBittorrent WebUI (blank uses qBittorrent default/category path).
+AUTODL_QBT_SAVE_PATH = ""
+
+# OPTIONAL: Enable Automatic Supersede & Cleanup Policy when a REPACK/REPACK2/v2 or replacement CRC32
+# collides on an already-grabbed canonical release slot (default False = keep prior torrents untouched).
+AUTODL_SUPERSEDE_ENABLED = False
+
+# Action applied to superseded torrents when AUTODL_SUPERSEDE_ENABLED is True:
+#   "quarantine" = tag 'superseded', stop, and move to AUTODL_QUARANTINE_SUBDIR
+#   "tag_only"   = tag 'superseded' in qBittorrent without moving or deleting
+#   "delete"     = permanently delete the superseded torrent + files via WebUI API
+AUTODL_SUPERSEDE_POLICY = "quarantine"
+
+# Subfolder name used when AUTODL_SUPERSEDE_POLICY is "quarantine".
+AUTODL_QUARANTINE_SUBDIR = "_Superseded"
+
+# Check qBittorrent WebUI seeding status and stop all seeding torrents immediately.
+AUTODL_STOP_SEEDING_ENABLED = True
+
+# Seconds between qBittorrent WebUI seeding-status sweeps in daemon/service mode.
+AUTODL_STOP_SEEDING_INTERVAL_SEC = 60
+
+# Windows Service ID registered via WinSW (NyaasiAutoDownloaderService.exe / .xml).
+AUTODL_SERVICE_NAME = "NyaasiAutoDownloader"
+
+# Persistent canonical release-slot ledger filename (stored beside nyaasi.py).
+AUTODL_STATE_FILENAME = "nyaasi_autodl_state.json"
+
 # ============================================================================
 
 import argparse
@@ -283,7 +340,10 @@ import subprocess
 import datetime
 import difflib
 import errno
+import http.cookiejar
 import http.server
+import signal
+from xml.sax.saxutils import escape as _xml_escape
 import json
 import logging
 import logging.handlers
@@ -371,6 +431,8 @@ def configure_logging(level_spec=None):
 
 
 _SECRET_REDACT_PATTERNS = (
+    (re.compile(r'("AUTODL_QBT_PASSWORD"\s*:\s*")([^"]+)(")'), r'\1[REDACTED]\3'),
+    (re.compile(r'(password=)([^&\s]+)', re.I), r'\1[REDACTED]'),
     (re.compile(r'(Bearer\s+)[A-Za-z0-9._\-]{12,}', re.IGNORECASE), r'\1[REDACTED]'),
     (re.compile(r'((?:access_token|client_secret|refresh_token)\s*[=:]\s*["\']?)[^\s&"\',}]+', re.IGNORECASE), r'\1[REDACTED]'),
 )
@@ -456,6 +518,23 @@ CONFIG_SCHEMA = [
     {"key": "LOG_MAX_BYTES", "group": "security", "type": "int", "min": 1048576, "max": 104857600, "desc": "Maximum rotating log file size in bytes."},
     {"key": "LOG_BACKUP_COUNT", "group": "security", "type": "int", "min": 0, "max": 20, "desc": "Number of rotated log backup files to retain."},
     {"key": "LOG_REDACT_SECRETS", "group": "security", "type": "bool", "desc": "Redact Bearer tokens and OAuth secrets in nyaasi_plugin.log."},
+    # Auto-Downloader, Optional Supersede Cleanup, Auto-Stop Seeding & WinSW Service
+    {"key": "AUTODL_ENABLED", "group": "autodl", "type": "bool", "desc": "Enable background AniList Auto-Downloader polling loop in --daemon / WinSW service mode."},
+    {"key": "AUTODL_QUERY", "group": "autodl", "type": "str", "desc": "Nyaa.si search query scanned by the Auto-Downloader on each poll cycle."},
+    {"key": "AUTODL_POLL_INTERVAL_SEC", "group": "autodl", "type": "int", "min": 30, "max": 86400, "desc": "Seconds between Auto-Downloader Nyaa.si poll cycles."},
+    {"key": "AUTODL_GRAB_DELAY_SEC", "group": "autodl", "type": "int", "min": 0, "max": 7200, "desc": "Optional holdback delay (seconds) after upload before grabbing (e.g. 900s skips rapid re-uploads)."},
+    {"key": "AUTODL_LOOKBACK_HOURS", "group": "autodl", "type": "int", "min": 1, "max": 720, "desc": "Rolling Nyaa.si UTC lookback window (hours) scanned per poll cycle."},
+    {"key": "AUTODL_QBT_URL", "group": "autodl", "type": "str", "desc": "qBittorrent WebUI API base URL (e.g. http://127.0.0.1:8080)."},
+    {"key": "AUTODL_QBT_USERNAME", "group": "autodl", "type": "str", "desc": "qBittorrent WebUI username (leave blank if localhost auth bypass is enabled)."},
+    {"key": "AUTODL_QBT_PASSWORD", "group": "autodl", "type": "str", "secret": True, "desc": "qBittorrent WebUI password (DPAPI-encrypted on Windows; never logged)."},
+    {"key": "AUTODL_QBT_CATEGORY", "group": "autodl", "type": "str", "desc": "Target qBittorrent category assigned to auto-downloaded torrents."},
+    {"key": "AUTODL_QBT_SAVE_PATH", "group": "autodl", "type": "str", "desc": "Optional custom save path for auto-downloaded torrents (blank = qBittorrent default)."},
+    {"key": "AUTODL_SUPERSEDE_ENABLED", "group": "autodl", "type": "bool", "desc": "OPTIONAL: Automatically act on prior torrents when a REPACK/REPACK2/v2 or replacement CRC32 hits the same canonical slot."},
+    {"key": "AUTODL_SUPERSEDE_POLICY", "group": "autodl", "type": "choice", "choices": ["quarantine", "tag_only", "delete"], "desc": "Supersede action when enabled: quarantine (tag + move to _Superseded), tag_only, or delete."},
+    {"key": "AUTODL_QUARANTINE_SUBDIR", "group": "autodl", "type": "str", "desc": "Subfolder name used when AUTODL_SUPERSEDE_POLICY is set to quarantine."},
+    {"key": "AUTODL_STOP_SEEDING_ENABLED", "group": "autodl", "type": "bool", "desc": "Check qBittorrent WebUI seeding status and stop all seeding torrents immediately."},
+    {"key": "AUTODL_STOP_SEEDING_INTERVAL_SEC", "group": "autodl", "type": "int", "min": 10, "max": 3600, "desc": "Seconds between WebUI seeding-status sweeps in daemon/service mode."},
+    {"key": "AUTODL_SERVICE_NAME", "group": "autodl", "type": "str", "desc": "Windows Service ID managed via WinSW (NyaasiAutoDownloaderService.exe / .xml)."},
 ]
 
 _CONFIG_DEFAULTS = {item["key"]: globals()[item["key"]] for item in CONFIG_SCHEMA}
@@ -510,6 +589,9 @@ def _load_external_config(config_path=None):
         if k not in schema_by_key:
             continue
         try:
+            if k == "AUTODL_QBT_PASSWORD" and isinstance(raw_v, str) and raw_v.startswith("dpapi:"):
+                dec = _dpapi_unprotect(raw_v[6:])
+                raw_v = dec if dec is not None else ""
             coerced = _coerce_config_value(schema_by_key[k], raw_v)
             globals()[k] = coerced
             applied[k] = coerced
@@ -531,7 +613,12 @@ def _save_external_config(values_dict, config_path=None):
             continue
         coerced = _coerce_config_value(schema_by_key[k], raw_v)
         globals()[k] = coerced
-        clean[k] = list(coerced) if isinstance(coerced, tuple) else coerced
+        val_to_store = list(coerced) if isinstance(coerced, tuple) else coerced
+        if k == "AUTODL_QBT_PASSWORD" and isinstance(val_to_store, str) and val_to_store and not val_to_store.startswith("dpapi:") and ANILIST_ENCRYPT_TOKEN_DPAPI and _dpapi_available():
+            enc_pw = _dpapi_protect(val_to_store, local_machine=True)
+            if enc_pw:
+                val_to_store = "dpapi:" + enc_pw
+        clean[k] = val_to_store
     _atomic_write_json(path, clean, restrict_perms=False)
     _load_external_config(path)
     return path, len(clean)
@@ -780,7 +867,7 @@ def _dpapi_available():
     return os.name == "nt"
 
 
-def _dpapi_protect(plaintext):
+def _dpapi_protect(plaintext, local_machine=False):
     """Encrypt UTF-8 string using native Windows DPAPI (crypt32.dll::CryptProtectData)."""
     if os.name != "nt" or not plaintext:
         return None
@@ -793,7 +880,8 @@ def _dpapi_protect(plaintext):
     out_blob = DATA_BLOB()
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
-    if not crypt32.CryptProtectData(ctypes.byref(in_blob), "nyaasi-anilist-token", None, None, None, 0x01, ctypes.byref(out_blob)):
+    flags = 0x01 | (0x04 if local_machine else 0x00)
+    if not crypt32.CryptProtectData(ctypes.byref(in_blob), "nyaasi-anilist-token", None, None, None, flags, ctypes.byref(out_blob)):
         return None
     try:
         enc = ctypes.string_at(out_blob.pbData, out_blob.cbData)
@@ -829,7 +917,7 @@ def _save_auth_payload(auth_path, payload):
     to_save = dict(payload or {})
     tok = to_save.get("access_token")
     if tok and ANILIST_ENCRYPT_TOKEN_DPAPI and _dpapi_available():
-        enc = _dpapi_protect(tok)
+        enc = _dpapi_protect(tok, local_machine=True)
         if enc:
             to_save.pop("access_token", None)
             to_save["access_token_dpapi"] = enc
@@ -2506,6 +2594,11 @@ def run_anilist_setup_and_sync(argv=None):
     parser.add_argument("--gui-tk", action="store_true", help="Open the built-in pure-Python tkinter desktop fallback GUI.")
     parser.add_argument("--gui-server", action="store_true", help="Run loopback Control Center HTTP/API server for native WebView2 host.")
     parser.add_argument("--token", default="", help="CSRF session token for --gui-server.")
+    parser.add_argument("--daemon", action="store_true", help="Run background Auto-Downloader & Auto-Stop Seeding daemon (used by WinSW service).")
+    parser.add_argument("--autodl-once", action="store_true", help="Run a single Auto-Downloader + Auto-Stop Seeding pass and exit.")
+    parser.add_argument("--autodl-dry-run", action="store_true", help="Preview Auto-Downloader matches & supersede decisions without modifying qBittorrent.")
+    parser.add_argument("--stop-seeds-once", action="store_true", help="Immediately stop all seeding torrents via qBittorrent WebUI API and exit.")
+    parser.add_argument("--service", choices=["status", "install", "start", "stop", "restart", "uninstall"], default="", help="Manage the WinSW Windows Service from CLI.")
     args = parser.parse_args(argv)
     if args.log_level:
         configure_logging(args.log_level)
@@ -2537,6 +2630,27 @@ def run_anilist_setup_and_sync(argv=None):
 
     if args.gui:
         return launch_control_center_gui()
+
+    if args.service:
+        mgr = WinSWServiceManager()
+        res = mgr.get_status() if args.service == "status" else mgr.run_action(args.service)
+        _safe_print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok", True) else 1
+
+    if args.stop_seeds_once:
+        _load_external_config()
+        res = stop_all_seeding_now()
+        _safe_print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.autodl_dry_run or args.autodl_once:
+        _load_external_config()
+        res = run_autodl_cycle(dry_run=bool(args.autodl_dry_run))
+        _safe_print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.daemon:
+        return run_daemon_loop()
 
     if args.logout:
         for fp in (auth_path, cache_path):
@@ -3813,7 +3927,146 @@ class nyaasi(object):
 #  SELF-CONTAINED CONTROL CENTER GUI + CENTRALIZED LOG VIEWER
 # ============================================================================
 
-_CONTROL_CENTER_HTML_GZ_B64 = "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"
+_CONTROL_CENTER_HTML_GZ_B64 = (
+    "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"
+)
 _LOG_LINE_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d{3})\s+\[([A-Z]+)\]\s+(.*)$')
 
 
@@ -3927,7 +4180,7 @@ def run_doctor():
     })
 
     overall = "PASS" if all(c["status"] == "PASS" for c in checks) else ("FAIL" if any(c["status"] == "FAIL" for c in checks) else "WARN")
-    return {"overall": overall, "version": "4.1", "checks": checks}
+    return {"overall": overall, "version": "4.2", "checks": checks}
 
 
 def run_title_test(torrent_title):
@@ -3955,6 +4208,661 @@ def run_title_test(torrent_title):
         "formatted_preview": _format_auto_selected_name(torrent_title, _format_seq_number(1, 37), _resolve_status_badge(meta.get("status"))) if matched else torrent_title,
         "surfaces": {"head": head, "core": core, "segments": segs},
     }
+
+
+
+# ============================================================================
+#  DOMAIN 5: AUTO-DOWNLOADER, OPTIONAL SUPERSEDE, AUTO-STOP SEEDING & WINSW
+# ============================================================================
+
+_SEEDING_STATES = frozenset({"uploading", "stalledUP", "queuedUP", "forcedUP", "checkingUP"})
+_WINSW_DOWNLOAD_URL = "https://github.com/winsw/winsw/releases/download/v2.15.0/WinSW-x64.exe"
+_STREAM_SOURCE_RE = re.compile(r"\b(AMZN|NF|NETFLIX|CR|CRUNCHYROLL|DSNP|DISNEY|ADN|HIDIVE|BILI|BILIBILI|ABEMA|AT-X|SENTAI|HULU|ADN)\b", re.I)
+_CODEC_HEVC_RE = re.compile(r"\b(HEVC|H\.?265|x265)\b", re.I)
+_CODEC_AVC_RE = re.compile(r"\b(AVC|H\.?264|x264)\b", re.I)
+_AUDIO_MULTI_RE = re.compile(r"\b(MULTi|Multi-Audio)\b", re.I)
+_AUDIO_DUAL_RE = re.compile(r"\b(DUAL|Dual-Audio)\b", re.I)
+_AUDIO_JPN_RE = re.compile(r"\b(JPN|Japanese)\b", re.I)
+_REV_REPACK_RE = re.compile(r"\b(REPACK|PROPER)(\d*)\b", re.I)
+_REV_V_RE = re.compile(r"(?:\b|(?<=\d))v([2-9])\b", re.I)
+_CRC32_BRACKET_RE = re.compile(r"\[([0-9A-Fa-f]{8})\]")
+_BTIH_RE = re.compile(r"btih:([0-9A-Fa-f]{40}|[A-Za-z2-7]{32})", re.I)
+
+
+def _extract_infohash_from_link(link):
+    m = _BTIH_RE.search(str(link or ""))
+    if not m:
+        return ""
+    raw = m.group(1)
+    if len(raw) == 40:
+        return raw.lower()
+    try:
+        return base64.b32decode(raw.upper()).hex().lower()
+    except Exception:
+        return raw.lower()
+
+
+def _parse_release_slot(torrent_name, match_info=None):
+    """Build a canonical Release Slot key separating multi-group/encode variants while colliding REPACKs & CRC32 swaps."""
+    name = str(torrent_name or "")
+    info = match_info or {}
+    media_id = int(info.get("id") or info.get("media_id") or 0)
+    if media_id <= 0:
+        core_key = _normalize_title_text(info.get("matched_term") or name)[:48]
+    else:
+        core_key = str(media_id)
+
+    ep = info.get("torrent_ep")
+    if ep is None:
+        ep = _extract_episode_number_from_torrent(name)
+
+    group = (_extract_release_group(name) or "unknown").lower()
+
+    ms = _STREAM_SOURCE_RE.search(name)
+    src_tok = ms.group(1).upper() if ms else "GENERIC"
+    src_map = {"NETFLIX": "NF", "CRUNCHYROLL": "CR", "DISNEY": "DSNP", "BILIBILI": "BILI"}
+    stream_source = src_map.get(src_tok, src_tok)
+
+    if _CODEC_HEVC_RE.search(name):
+        codec = "HEVC"
+    elif _CODEC_AVC_RE.search(name):
+        codec = "AVC"
+    else:
+        codec = "DEFAULT"
+
+    if _AUDIO_MULTI_RE.search(name):
+        audio = "MULTI"
+    elif _AUDIO_DUAL_RE.search(name):
+        audio = "DUAL"
+    elif _AUDIO_JPN_RE.search(name):
+        audio = "JPN"
+    else:
+        audio = "DEFAULT"
+
+    rev_rank = 0
+    rm = _REV_REPACK_RE.search(name)
+    if rm:
+        num = int(rm.group(2)) if rm.group(2) else 1
+        rev_rank = max(rev_rank, 10 * num)
+    vm = _REV_V_RE.search(name)
+    if vm:
+        rev_rank = max(rev_rank, int(vm.group(1)))
+
+    cm = _CRC32_BRACKET_RE.search(name)
+    crc32 = cm.group(1).upper() if cm else ""
+
+    slot_key = "{0}|ep:{1}|{2}|{3}|{4}|{5}".format(
+        core_key, ep if ep is not None else "batch", group, stream_source, codec, audio
+    )
+    return {
+        "slot_key": slot_key,
+        "media_id": media_id,
+        "episode": ep,
+        "group": group,
+        "stream_source": stream_source,
+        "codec": codec,
+        "audio_profile": audio,
+        "revision_rank": rev_rank,
+        "crc32": crc32,
+    }
+
+
+def _is_superseding_release(old_rec, new_rec):
+    """Return True if new_rec supersedes old_rec on the same canonical release slot."""
+    if not old_rec or not new_rec:
+        return False
+    old_hash = (old_rec.get("infohash") or "").lower()
+    new_hash = (new_rec.get("infohash") or "").lower()
+    if old_hash and new_hash and old_hash == new_hash:
+        return False
+    if (old_rec.get("name") or "").strip() == (new_rec.get("name") or "").strip():
+        return False
+    old_rev = int(old_rec.get("revision_rank") or 0)
+    new_rev = int(new_rec.get("revision_rank") or 0)
+    if new_rev > old_rev:
+        return True
+    old_crc = (old_rec.get("crc32") or "").upper()
+    new_crc = (new_rec.get("crc32") or "").upper()
+    old_ts = int(old_rec.get("pub_ts") or 0)
+    new_ts = int(new_rec.get("pub_ts") or 0)
+    if old_crc and new_crc and old_crc != new_crc and new_ts >= old_ts:
+        return True
+    return False
+
+
+class QBittorrentWebAPIClient(object):
+    """Zero-dependency qBittorrent WebUI API v2 client (v5+ /stop with automatic v4 /pause fallback)."""
+
+    def __init__(self, base_url=None, username=None, password=None, timeout=15):
+        self.base_url = str(base_url or AUTODL_QBT_URL or "http://127.0.0.1:8080").rstrip("/")
+        self.username = AUTODL_QBT_USERNAME if username is None else str(username)
+        self.password = AUTODL_QBT_PASSWORD if password is None else str(password)
+        self.timeout = int(timeout)
+        self._jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self._jar))
+        self._logged_in = False
+
+    def _request(self, method, path, data=None, content_type=None, retry_auth=True):
+        url = self.base_url + path
+        headers = {"User-Agent": "NyaasiControlCenter/4.2"}
+        body = None
+        if data is not None:
+            if isinstance(data, dict):
+                body = urllib.parse.urlencode(data).encode("utf-8")
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            else:
+                body = data
+                if content_type:
+                    headers["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            if e.code == 403 and retry_auth and self.username:
+                self._logged_in = False
+                self.login()
+                return self._request(method, path, data=data, content_type=content_type, retry_auth=False)
+            return e.code, e.read().decode("utf-8", errors="replace")
+
+    def login(self):
+        if not self.username:
+            self._logged_in = True
+            return True
+        code, txt = self._request(
+            "POST", "/api/v2/auth/login",
+            data={"username": self.username, "password": self.password},
+            retry_auth=False,
+        )
+        if code == 200 and "Ok" in txt:
+            self._logged_in = True
+            return True
+        raise RuntimeError("qBittorrent WebUI login failed (HTTP {0}: {1})".format(code, txt.strip()))
+
+    def ensure_login(self):
+        if not self._logged_in:
+            self.login()
+
+    def test_connection(self):
+        try:
+            self.ensure_login()
+            c1, qver = self._request("GET", "/api/v2/app/version")
+            if c1 != 200:
+                return {"ok": False, "error": "HTTP {0} on /api/v2/app/version".format(c1)}
+            _, wver = self._request("GET", "/api/v2/app/webapiVersion")
+            torrents = self.list_torrents()
+            seeding = [t for t in torrents if t.get("state") in _SEEDING_STATES]
+            return {
+                "ok": True,
+                "qbt_version": qver.strip(),
+                "webapi_version": wver.strip(),
+                "torrent_count": len(torrents),
+                "seeding_count": len(seeding),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def list_torrents(self, status_filter=None):
+        self.ensure_login()
+        qs = "?filter=" + urllib.parse.quote(status_filter) if status_filter else ""
+        code, txt = self._request("GET", "/api/v2/torrents/info" + qs)
+        if code != 200:
+            raise RuntimeError("qBittorrent /api/v2/torrents/info failed (HTTP {0})".format(code))
+        return json.loads(txt) if txt.strip() else []
+
+    def stop_torrents(self, hashes):
+        if not hashes:
+            return True
+        self.ensure_login()
+        joined = "|".join(hashes)
+        code, txt = self._request("POST", "/api/v2/torrents/stop", data={"hashes": joined})
+        if code == 404:
+            code, txt = self._request("POST", "/api/v2/torrents/pause", data={"hashes": joined})
+        if code != 200:
+            raise RuntimeError("Failed to stop torrents (HTTP {0}: {1})".format(code, txt.strip()))
+        return True
+
+    def stop_all_seeding_torrents(self):
+        torrents = self.list_torrents()
+        seeding = [t for t in torrents if t.get("state") in _SEEDING_STATES]
+        hashes = [t.get("hash") for t in seeding if t.get("hash")]
+        if hashes:
+            self.stop_torrents(hashes)
+            logger.info("[Auto-Stop Seeding] Stopped %d seeding torrent(s): %s", len(hashes), [t.get("name", "")[:60] for t in seeding[:8]])
+        return {
+            "ok": True,
+            "checked": len(torrents),
+            "stopped_count": len(hashes),
+            "stopped": [{"hash": t.get("hash"), "name": t.get("name"), "state": t.get("state")} for t in seeding],
+        }
+
+    def add_torrent(self, url_or_magnet, category="", save_path="", tags=""):
+        self.ensure_login()
+        boundary = "----NyaasiBoundary" + secrets.token_hex(8)
+        parts = []
+        fields = {"urls": str(url_or_magnet)}
+        if category:
+            fields["category"] = str(category)
+        if save_path:
+            fields["savepath"] = str(save_path)
+        if tags:
+            fields["tags"] = str(tags)
+        for k, v in fields.items():
+            parts.append(("--{0}\r\nContent-Disposition: form-data; name=\"{1}\"\r\n\r\n{2}\r\n").format(boundary, k, v).encode("utf-8"))
+        parts.append(("--{0}--\r\n").format(boundary).encode("utf-8"))
+        body = b"".join(parts)
+        code, txt = self._request("POST", "/api/v2/torrents/add", data=body, content_type="multipart/form-data; boundary=" + boundary)
+        if code != 200:
+            raise RuntimeError("Failed to add torrent (HTTP {0}: {1})".format(code, txt.strip()))
+        return True
+
+    def add_tags(self, hashes, tags):
+        if not hashes or not tags:
+            return True
+        self.ensure_login()
+        code, txt = self._request("POST", "/api/v2/torrents/addTags", data={"hashes": "|".join(hashes), "tags": str(tags)})
+        if code != 200:
+            raise RuntimeError("addTags failed (HTTP {0}: {1})".format(code, txt.strip()))
+        return True
+
+    def set_location(self, hashes, location):
+        if not hashes or not location:
+            return True
+        self.ensure_login()
+        code, txt = self._request("POST", "/api/v2/torrents/setLocation", data={"hashes": "|".join(hashes), "location": str(location)})
+        if code != 200:
+            raise RuntimeError("setLocation failed (HTTP {0}: {1})".format(code, txt.strip()))
+        return True
+
+    def delete_torrents(self, hashes, delete_files=False):
+        if not hashes:
+            return True
+        self.ensure_login()
+        code, txt = self._request("POST", "/api/v2/torrents/delete", data={"hashes": "|".join(hashes), "deleteFiles": "true" if delete_files else "false"})
+        if code != 200:
+            raise RuntimeError("delete failed (HTTP {0}: {1})".format(code, txt.strip()))
+        return True
+
+
+def _load_autodl_state(state_path=None):
+    path = state_path or _find_data_file(AUTODL_STATE_FILENAME)
+    data = _read_json_file(path)
+    if not isinstance(data, dict):
+        return {"version": 1, "slots": {}, "last_run_utc": 0, "total_superseded": 0}
+    data.setdefault("slots", {})
+    data.setdefault("total_superseded", 0)
+    return data
+
+
+def _save_autodl_state(state, state_path=None):
+    path = state_path or _find_data_file(AUTODL_STATE_FILENAME)
+    lock_path = path + ".lock"
+    with _cross_process_lock(lock_path, timeout_sec=10.0):
+        _atomic_write_json(path, state, restrict_perms=False)
+    return path
+
+
+def stop_all_seeding_now(client=None):
+    try:
+        cli = client or QBittorrentWebAPIClient()
+        return cli.stop_all_seeding_torrents()
+    except Exception as exc:
+        logger.error("[Auto-Stop Seeding] Failed: %s", exc)
+        return {"ok": False, "error": str(exc), "stopped_count": 0}
+
+
+def _fetch_url_standalone(url, timeout=None):
+    """Pure-stdlib Nyaa.si page fetcher (works in headless --daemon / WinSW service without qBittorrent helpers)."""
+    to = int(timeout or NYAA_REQUEST_TIMEOUT or 15)
+    retries = max(1, int(FETCH_RETRIES or 3))
+    base_delay = float(NYAA_BACKOFF_BASE_SEC or 0.5)
+    last_err = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept-Encoding": "gzip",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=to) as resp:
+                raw = resp.read()
+                if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                return raw.decode("utf-8", errors="replace")
+        except Exception as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(base_delay * (2 ** attempt))
+    logger.warning("[Auto-DL] Standalone fetch failed for %s: %s", url, last_err)
+    return ""
+
+
+def _fetch_nyaa_entries_for_autodl(query, lookback_hours=48):
+    """Fetch live Nyaa.si entries within the rolling UTC lookback window using pure-stdlib HTTP + plugin parser."""
+    engine = nyaasi()
+    now_ts = int(time.time())
+    min_ts = now_ts - max(1, int(lookback_hours)) * 3600
+    encoded_q = urllib.parse.quote_plus(str(query or DEFAULT_QUERY))
+    mirrors = list(NYAA_MIRRORS) if NYAA_MIRRORS else [engine.url]
+    collected = []
+    for page in range(1, min(15, int(MAX_PAGES)) + 1):
+        html_text = ""
+        for mirror in mirrors:
+            m_base = str(mirror).rstrip("/")
+            url = "{0}/?f=0&c={1}&q={2}&s=id&o=desc{3}".format(
+                m_base, NYAA_CATEGORY, encoded_q, "" if page == 1 else "&p={0}".format(page)
+            )
+            html_text = _fetch_url_standalone(url)
+            if html_text:
+                break
+        if not html_text:
+            break
+        hits = engine._parse_page(html_text)
+        if not hits:
+            break
+        reached_old = False
+        for item in hits:
+            ts = int(item.get("pub_date") or 0)
+            if ts and ts < min_ts:
+                reached_old = True
+                continue
+            collected.append(item)
+        if reached_old:
+            break
+    return collected
+
+
+def run_autodl_cycle(dry_run=False, client=None, entries_override=None, matcher_override=None, state_path=None):
+    """Execute one zero-future-error Auto-Downloader + Optional Supersede + Auto-Stop Seeding cycle."""
+    _load_external_config()
+    now_ts = int(time.time())
+    state = _load_autodl_state(state_path)
+    slots = state["slots"]
+
+    matcher = matcher_override
+    if matcher is None:
+        cache_path = _find_data_file(ANILIST_CACHE_FILENAME)
+        cache_data = _read_json_file(cache_path)
+        if not cache_data:
+            return {"ok": False, "error": "AniList cache not found. Sync AniList first."}
+        matcher = AniListTitleMatcher(cache_data)
+
+    try:
+        entries = list(entries_override) if entries_override is not None else _fetch_nyaa_entries_for_autodl(AUTODL_QUERY, AUTODL_LOOKBACK_HOURS)
+    except Exception as exc:
+        return {"ok": False, "error": "Nyaa.si fetch failed: " + str(exc)}
+
+    cli = client or (None if dry_run else QBittorrentWebAPIClient())
+    added = []
+    superseded = []
+    deferred = []
+    skipped = 0
+
+    for item in entries:
+        raw_name = item.get("name") or ""
+        matched, score, meta = matcher.match_full_info(raw_name)
+        if not matched:
+            skipped += 1
+            continue
+        if ANILIST_UNWATCHED_ONLY and meta.get("is_watched"):
+            skipped += 1
+            continue
+
+        pub_ts = int(item.get("pub_date") or now_ts)
+        if AUTODL_GRAB_DELAY_SEC > 0 and (now_ts - pub_ts) < int(AUTODL_GRAB_DELAY_SEC):
+            deferred.append({"name": raw_name, "wait_sec": int(AUTODL_GRAB_DELAY_SEC) - (now_ts - pub_ts)})
+            continue
+
+        slot = _parse_release_slot(raw_name, meta)
+        slot_key = slot["slot_key"]
+        link = item.get("link") or ""
+        infohash = item.get("infohash") or _extract_infohash_from_link(link)
+        new_rec = {
+            "name": raw_name,
+            "link": link,
+            "infohash": infohash,
+            "pub_ts": pub_ts,
+            "added_utc": now_ts,
+            "revision_rank": slot["revision_rank"],
+            "crc32": slot["crc32"],
+            "media_id": slot["media_id"],
+            "episode": slot["episode"],
+            "group": slot["group"],
+        }
+
+        prev = slots.get(slot_key)
+        if prev is None:
+            if not dry_run:
+                cli.add_torrent(link, category=AUTODL_QBT_CATEGORY, save_path=AUTODL_QBT_SAVE_PATH, tags="nyaasi-autodl")
+                new_rec["history"] = []
+                slots[slot_key] = new_rec
+            added.append({"slot": slot_key, "name": raw_name, "infohash": infohash, "action": "add"})
+            continue
+
+        if _is_superseding_release(prev, new_rec):
+            policy_action = "none (AUTODL_SUPERSEDE_ENABLED=False)"
+            old_hash = prev.get("infohash") or ""
+            if not dry_run:
+                cli.add_torrent(link, category=AUTODL_QBT_CATEGORY, save_path=AUTODL_QBT_SAVE_PATH, tags="nyaasi-autodl")
+                if AUTODL_SUPERSEDE_ENABLED and old_hash:
+                    pol = str(AUTODL_SUPERSEDE_POLICY or "quarantine").lower()
+                    if pol == "delete":
+                        cli.delete_torrents([old_hash], delete_files=True)
+                        policy_action = "delete"
+                    elif pol == "tag_only":
+                        cli.add_tags([old_hash], "superseded")
+                        policy_action = "tag_only"
+                    else:
+                        cli.add_tags([old_hash], "superseded")
+                        cli.stop_torrents([old_hash])
+                        base_loc = AUTODL_QBT_SAVE_PATH or ""
+                        q_sub = AUTODL_QUARANTINE_SUBDIR or "_Superseded"
+                        q_loc = os.path.join(base_loc, q_sub) if base_loc else q_sub
+                        cli.set_location([old_hash], q_loc)
+                        policy_action = "quarantine:" + q_loc
+                hist = list(prev.get("history") or [])
+                hist.append({"name": prev.get("name"), "infohash": old_hash, "replaced_utc": now_ts, "policy": policy_action})
+                new_rec["history"] = hist[-10:]
+                slots[slot_key] = new_rec
+                state["total_superseded"] = int(state.get("total_superseded") or 0) + 1
+            else:
+                if AUTODL_SUPERSEDE_ENABLED:
+                    policy_action = "would:" + str(AUTODL_SUPERSEDE_POLICY or "quarantine")
+            superseded.append({"slot": slot_key, "old_name": prev.get("name"), "new_name": raw_name, "policy": policy_action})
+
+    stopped_seeds = 0
+    if AUTODL_STOP_SEEDING_ENABLED and not dry_run and cli is not None:
+        try:
+            sres = cli.stop_all_seeding_torrents()
+            stopped_seeds = int(sres.get("stopped_count") or 0)
+        except Exception as exc:
+            logger.warning("[Auto-DL] Auto-Stop Seeding sweep failed: %s", exc)
+
+    if not dry_run:
+        state["last_run_utc"] = now_ts
+        _save_autodl_state(state, state_path)
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "scanned": len(entries),
+        "skipped": skipped,
+        "deferred_count": len(deferred),
+        "added_count": len(added),
+        "superseded_count": len(superseded),
+        "supersede_enabled": bool(AUTODL_SUPERSEDE_ENABLED),
+        "supersede_policy": str(AUTODL_SUPERSEDE_POLICY),
+        "stopped_seeds": stopped_seeds,
+        "added": added,
+        "superseded": superseded,
+        "deferred": deferred,
+    }
+
+
+def run_daemon_loop():
+    """Headless background daemon executed by WinSW Windows Service."""
+    stop_flag = {"stop": False}
+
+    def _on_signal(signum, frame):
+        stop_flag["stop"] = True
+        logger.info("[Daemon] Received signal %s; shutting down cleanly.", signum)
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        if hasattr(signal, sig_name):
+            try:
+                signal.signal(getattr(signal, sig_name), _on_signal)
+            except Exception:
+                pass
+
+    logger.info("[Daemon] Starting Nyaa.si AniList v4.2 background service loop.")
+    last_autodl = 0.0
+    last_seed_sweep = 0.0
+    while not stop_flag["stop"]:
+        try:
+            _load_external_config()
+            now = time.time()
+            if AUTODL_STOP_SEEDING_ENABLED and (now - last_seed_sweep) >= max(10, int(AUTODL_STOP_SEEDING_INTERVAL_SEC)):
+                stop_all_seeding_now()
+                last_seed_sweep = now
+            if AUTODL_ENABLED and (now - last_autodl) >= max(30, int(AUTODL_POLL_INTERVAL_SEC)):
+                res = run_autodl_cycle(dry_run=False)
+                logger.info("[Daemon] Auto-DL cycle: ok=%s added=%s superseded=%s seeds_stopped=%s",
+                            res.get("ok"), res.get("added_count"), res.get("superseded_count"), res.get("stopped_seeds"))
+                last_autodl = now
+        except Exception as exc:
+            logger.error("[Daemon] Loop error (recovering): %s", exc)
+        for _ in range(5):
+            if stop_flag["stop"]:
+                break
+            time.sleep(1)
+    logger.info("[Daemon] Exited cleanly.")
+    return 0
+
+
+class WinSWServiceManager(object):
+    """Manage the WinSW (https://github.com/winsw/winsw) Windows Service directly from NyaasiControlCenter."""
+
+    def __init__(self, base_dir=None, service_name=None):
+        self.base_dir = base_dir or (os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd())
+        self.service_name = str(service_name or AUTODL_SERVICE_NAME or "NyaasiAutoDownloader").strip()
+        self.exe_name = self.service_name + "Service.exe"
+        self.xml_name = self.service_name + "Service.xml"
+        self.exe_path = os.path.join(self.base_dir, self.exe_name)
+        self.xml_path = os.path.join(self.base_dir, self.xml_name)
+
+    def _is_admin(self):
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+
+    def render_xml(self, python_exe=None, script_path=None):
+        py = python_exe or sys.executable
+        sc = script_path or os.path.abspath(__file__)
+        log_dir = os.path.join(self.base_dir, "service_logs")
+        return (
+            "<service>\n"
+            "  <id>{sid}</id>\n"
+            "  <name>Nyaa.si AniList Auto-Downloader (v4.2)</name>\n"
+            "  <description>Background AniList Auto-Downloader, Optional Supersede Cleanup, and Auto-Stop Seeding service for qBittorrent.</description>\n"
+            "  <executable>{py}</executable>\n"
+            "  <arguments>-u &quot;{sc}&quot; --daemon</arguments>\n"
+            "  <workingdirectory>{wd}</workingdirectory>\n"
+            "  <startmode>Automatic</startmode>\n"
+            "  <onfailure action=\"restart\" delay=\"10 sec\" />\n"
+            "  <onfailure action=\"restart\" delay=\"30 sec\" />\n"
+            "  <logpath>{ld}</logpath>\n"
+            "  <log mode=\"roll-by-size\">\n"
+            "    <sizeThreshold>10240</sizeThreshold>\n"
+            "    <keepFiles>4</keepFiles>\n"
+            "  </log>\n"
+            "</service>\n"
+        ).format(
+            sid=_xml_escape(self.service_name),
+            py=_xml_escape(py),
+            sc=_xml_escape(sc),
+            wd=_xml_escape(self.base_dir),
+            ld=_xml_escape(log_dir),
+        )
+
+    def write_xml(self):
+        os.makedirs(os.path.join(self.base_dir, "service_logs"), exist_ok=True)
+        xml_txt = self.render_xml()
+        with open(self.xml_path, "w", encoding="utf-8") as f:
+            f.write(xml_txt)
+        return self.xml_path
+
+    def get_status(self):
+        winsw_present = os.path.isfile(self.exe_path)
+        xml_present = os.path.isfile(self.xml_path)
+        state = "UNSUPPORTED" if os.name != "nt" else ("NOT_INSTALLED" if winsw_present else "WINSW_MISSING")
+        detail = ""
+        if os.name == "nt" and winsw_present:
+            try:
+                p = subprocess.run([self.exe_path, "status"], cwd=self.base_dir, capture_output=True, text=True, timeout=10)
+                out = (p.stdout or p.stderr or "").strip()
+                detail = out
+                low = out.lower()
+                if "started" in low or "running" in low:
+                    state = "RUNNING"
+                elif "stopped" in low:
+                    state = "STOPPED"
+                elif "nonexistent" in low or "not installed" in low:
+                    state = "NOT_INSTALLED"
+                else:
+                    state = out.upper()[:24] or "NOT_INSTALLED"
+            except Exception as exc:
+                detail = str(exc)
+        return {
+            "ok": True,
+            "platform": os.name,
+            "service_name": self.service_name,
+            "winsw_exe_name": self.exe_name,
+            "winsw_exe": self.exe_path,
+            "winsw_present": winsw_present,
+            "xml_path": self.xml_path,
+            "xml_present": xml_present,
+            "state": state,
+            "is_admin": self._is_admin(),
+            "detail": detail,
+        }
+
+    def download_winsw(self):
+        tmp = self.exe_path + ".part"
+        req = urllib.request.Request(_WINSW_DOWNLOAD_URL, headers={"User-Agent": "NyaasiControlCenter/4.2"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+        os.replace(tmp, self.exe_path)
+        self.write_xml()
+        return {"ok": True, "path": self.exe_path, "size_bytes": os.path.getsize(self.exe_path), "message": "Downloaded WinSW-x64.exe -> " + self.exe_name}
+
+    def run_action(self, action):
+        act = str(action or "").strip().lower()
+        if act not in ("install", "start", "stop", "restart", "uninstall"):
+            return {"ok": False, "error": "Unsupported service action: " + act}
+        if os.name != "nt":
+            return {"ok": False, "error": "WinSW Windows Service control is only available on Windows."}
+        if not os.path.isfile(self.exe_path):
+            return {"ok": False, "error": self.exe_name + " not found. Click 'Download WinSW-x64.exe' first."}
+        if act in ("install", "start", "restart"):
+            self.write_xml()
+        if self._is_admin():
+            p = subprocess.run([self.exe_path, act], cwd=self.base_dir, capture_output=True, text=True, timeout=30)
+            out = ((p.stdout or "") + " " + (p.stderr or "")).strip()
+            return {"ok": p.returncode == 0, "action": act, "returncode": p.returncode, "output": out, "message": "WinSW " + act + (" succeeded" if p.returncode == 0 else " failed: " + out)}
+        import ctypes
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", self.exe_path, act, self.base_dir, 0)
+        ok = int(rc) > 32
+        return {"ok": ok, "action": act, "elevated": True, "message": ("UAC elevation launched for WinSW " + act) if ok else ("UAC elevation declined (code=" + str(rc) + ")")}
 
 
 def run_gui_server(port=0, token=""):
@@ -4035,6 +4943,26 @@ def run_gui_server(port=0, token=""):
                 self._send_json(run_doctor())
                 return
 
+            if parsed.path == "/api/service/status":
+                _load_external_config()
+                self._send_json(WinSWServiceManager().get_status())
+                return
+
+            if parsed.path == "/api/autodl/status":
+                _load_external_config()
+                st = _load_autodl_state()
+                self._send_json({
+                    "ok": True,
+                    "enabled": bool(AUTODL_ENABLED),
+                    "supersede_enabled": bool(AUTODL_SUPERSEDE_ENABLED),
+                    "supersede_policy": str(AUTODL_SUPERSEDE_POLICY),
+                    "stop_seeding_enabled": bool(AUTODL_STOP_SEEDING_ENABLED),
+                    "last_run_utc": st.get("last_run_utc", 0),
+                    "superseded_count": st.get("total_superseded", 0),
+                    "slots": st.get("slots", {}),
+                })
+                return
+
             if parsed.path == "/api/logs":
                 qs = urllib.parse.parse_qs(parsed.query)
                 lvl = (qs.get("level") or ["ALL"])[0]
@@ -4081,6 +5009,34 @@ def run_gui_server(port=0, token=""):
 
             if parsed.path == "/api/test":
                 self._send_json(run_title_test(body.get("title") or ""))
+                return
+
+            if parsed.path == "/api/service/action":
+                _load_external_config()
+                self._send_json(WinSWServiceManager().run_action(body.get("action") or ""))
+                return
+
+            if parsed.path == "/api/service/download-winsw":
+                _load_external_config()
+                try:
+                    self._send_json(WinSWServiceManager().download_winsw())
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, code=500)
+                return
+
+            if parsed.path == "/api/autodl/test-qbt":
+                _load_external_config()
+                self._send_json(QBittorrentWebAPIClient().test_connection())
+                return
+
+            if parsed.path == "/api/autodl/stop-seeds":
+                _load_external_config()
+                self._send_json(stop_all_seeding_now())
+                return
+
+            if parsed.path == "/api/autodl/run":
+                _load_external_config()
+                self._send_json(run_autodl_cycle(dry_run=bool(body.get("dry_run", False))))
                 return
 
             if parsed.path == "/api/logs/level":
@@ -4154,7 +5110,7 @@ def run_gui_tk():
     from tkinter import ttk, messagebox
     _load_external_config()
     root = tk.Tk()
-    root.title("Nyaa.si AniList Control Center v4.1 (Fallback Desktop GUI)")
+    root.title("Nyaa.si AniList Control Center v4.2 (Fallback Desktop GUI)")
     root.geometry("920x660")
     root.configure(bg="#0b111b")
 
@@ -4162,6 +5118,7 @@ def run_gui_tk():
     nb.pack(fill="both", expand=True, padx=10, pady=10)
     vars_map = {}
     group_titles = {
+        "autodl": "Auto-DL & WinSW",
         "search": "Search & Display",
         "anilist": "AniList & Matching",
         "network": "Network & Mirrors",

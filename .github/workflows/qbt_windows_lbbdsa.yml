@@ -251,6 +251,33 @@ jobs:
           "QBT_NOVA2_PATH=$nova2" | Out-File -FilePath $env:GITHUB_ENV -Append
           "QBT_PROFILE_DIR=$profileDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Fetch WinSW-x64.exe & Verify Live Windows Service Lifecycle (LBBDSA)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $enginesDir = $env:QBT_ENGINES_DIR
+          $winswDst = Join-Path $enginesDir "NyaasiAutoDownloaderService.exe"
+          Write-Host "[WINSW] Downloading official WinSW v2.15.0 (WinSW-x64.exe)..."
+          Invoke-WebRequest -Uri "https://github.com/winsw/winsw/releases/download/v2.15.0/WinSW-x64.exe" -OutFile $winswDst -UseBasicParsing
+          $szMB = [math]::Round((Get-Item $winswDst).Length / 1MB, 2)
+          Write-Host "[WINSW] Downloaded $winswDst ($szMB MB)"
+          "WINSW_EXE=$winswDst" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          Write-Host "[WINSW-LBBDSA] Testing install -> start -> status -> stop -> uninstall on windows-latest..."
+          python "$enginesDir\nyaasi.py" --service install
+          if ($LASTEXITCODE -ne 0) { throw "WinSW install failed (exit=$LASTEXITCODE)" }
+          python "$enginesDir\nyaasi.py" --service start
+          if ($LASTEXITCODE -ne 0) { throw "WinSW start failed (exit=$LASTEXITCODE)" }
+          Start-Sleep -Seconds 3
+          $stJson = python "$enginesDir\nyaasi.py" --service status | Out-String
+          Write-Host "[WINSW-LBBDSA] Status while running: $stJson"
+          if ($stJson -notmatch '"state":\s*"RUNNING"') { throw "Expected WinSW service RUNNING, got: $stJson" }
+          python "$enginesDir\nyaasi.py" --service stop
+          if ($LASTEXITCODE -ne 0) { throw "WinSW stop failed (exit=$LASTEXITCODE)" }
+          python "$enginesDir\nyaasi.py" --service uninstall
+          if ($LASTEXITCODE -ne 0) { throw "WinSW uninstall failed (exit=$LASTEXITCODE)" }
+          Write-Host "[WINSW-LBBDSA] Full Windows Service lifecycle verified with 0 lingering services!"
+
       - name: Programmatic LBBDSA (Replay + Edge Cases + Live Windows nova2.py)
         shell: pwsh
         run: |
@@ -398,6 +425,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$pkgStage\gui_host" | Out-Null
           Copy-Item -Path "apps\qbittorrent-nyaasi-anilist\nyaasi.py" -Destination "$pkgStage\nyaasi.py" -Force
           if ($env:GUI_HOST_EXE -and (Test-Path $env:GUI_HOST_EXE)) { Copy-Item -Path $env:GUI_HOST_EXE -Destination "$pkgStage\NyaasiControlCenter.exe" -Force }
+          if ($env:WINSW_EXE -and (Test-Path $env:WINSW_EXE)) { Copy-Item -Path $env:WINSW_EXE -Destination "$pkgStage\NyaasiAutoDownloaderService.exe" -Force }
           if (Test-Path "apps\qbittorrent-nyaasi-anilist\README.md") { Copy-Item -Path "apps\qbittorrent-nyaasi-anilist\README.md" -Destination "$pkgStage\README.md" -Force }
           if (Test-Path "apps\qbittorrent-nyaasi-anilist\BUILD.md") { Copy-Item -Path "apps\qbittorrent-nyaasi-anilist\BUILD.md" -Destination "$pkgStage\BUILD.md" -Force }
           Copy-Item -Path "apps\qbittorrent-nyaasi-anilist\gui_host\*" -Destination "$pkgStage\gui_host\" -Recurse -Force
