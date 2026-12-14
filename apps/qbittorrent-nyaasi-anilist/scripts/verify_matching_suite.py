@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.2.2" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.2.3" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.2.2" in html_body
+                "Nyaa.si AniList Control Center v4.2.3" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.2.2"
+                and doc_res.get("version") == "4.2.3"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.2.2" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.2.3" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),
@@ -1304,6 +1304,81 @@ def main():
     v40_tests["V422_T03_gui_error_toast_displays_res_error"] = {
         "passed": bool("Auto-DL failed: " in html_body and "res.error" in html_body),
     }
+
+    # --- v4.2.3 Tests: Auto-Create Missing Category & Existing Infohash / HTTP 409 Adoption ---
+    _v423_state = {"categories": {}, "created": [], "existing_hash": "a" * 40, "dup_hash": "b" * 40, "add_calls": 0}
+    class _MockQbt409Handler(_hs.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            if self.path == "/api/v2/app/version":
+                self.send_response(200); self.end_headers(); self.wfile.write(b"v5.3.1")
+            elif self.path == "/api/v2/torrents/categories":
+                self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(_v423_state["categories"]).encode("utf-8"))
+            elif self.path.startswith("/api/v2/torrents/info?hashes="):
+                h_req = self.path.split("hashes=", 1)[1].lower()
+                if h_req in (_v423_state["existing_hash"], _v423_state["dup_hash"]):
+                    self.send_response(200); self.end_headers(); self.wfile.write(json.dumps([{"hash": h_req, "name": "Existing"}]).encode("utf-8"))
+                else:
+                    self.send_response(200); self.end_headers(); self.wfile.write(b"[]")
+            elif self.path.startswith("/api/v2/torrents/info"):
+                self.send_response(200); self.end_headers(); self.wfile.write(json.dumps([{"hash": _v423_state["existing_hash"], "name": "Existing", "state": "stoppedUP"}]).encode("utf-8"))
+            else:
+                self.send_response(404); self.end_headers()
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(n).decode("utf-8", errors="replace") if n else ""
+            if self.path == "/api/v2/torrents/createCategory":
+                qs = urllib.parse.parse_qs(body)
+                cat = (qs.get("category") or [""])[0]
+                if cat:
+                    _v423_state["categories"][cat] = {"name": cat, "savePath": ""}
+                    _v423_state["created"].append(cat)
+                self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+                return
+            if self.path == "/api/v2/torrents/add":
+                _v423_state["add_calls"] += 1
+                if "My Anime" not in _v423_state["categories"]:
+                    self.send_response(409); self.end_headers(); self.wfile.write(b"Conflict: missing category")
+                    return
+                if _v423_state["dup_hash"] in body.lower():
+                    self.send_response(409); self.end_headers(); self.wfile.write(b"Conflict: duplicate")
+                    return
+                self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+                return
+            self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+
+    _s409 = _hs.HTTPServer(("127.0.0.1", 0), _MockQbt409Handler)
+    _p409 = _s409.server_address[1]
+    _th.Thread(target=_s409.serve_forever, daemon=True).start()
+    _st423 = os.path.join(os.path.dirname(out_report), "test_autodl_v423_state.json")
+    if os.path.exists(_st423): os.remove(_st423)
+    try:
+        cli423 = nyaasi.QBittorrentWebAPIClient(base_url=f"http://127.0.0.1:{_p409}", username="admin", password="")
+        r_new = cli423.add_torrent("magnet:?xt=urn:btih:" + "c"*40, category="My Anime")
+        v40_tests["V423_T01_auto_create_missing_category"] = {
+            "passed": bool(r_new is True and "My Anime" in _v423_state["created"]),
+            "created": list(_v423_state["created"]),
+        }
+        r_dup = cli423.add_torrent("magnet:?xt=urn:btih:" + _v423_state["dup_hash"], category="My Anime")
+        _e423 = [
+            {"name": "[Erai-raws] Ao no Hako Season 2 - 10 [1080p NF WEB-DL AVC EAC3][MultiSub][0E3FA497].mkv", "link": "magnet:?xt=urn:btih:" + _v423_state["existing_hash"], "pub_date": 1797200000},
+            {"name": "[Erai-raws] Ao no Hako Season 2 - 11 [1080p NF WEB-DL AVC EAC3][MultiSub][1E3FA498].mkv", "link": "magnet:?xt=urn:btih:" + _v423_state["dup_hash"], "pub_date": 1797200010},
+        ]
+        _prev_cat = nyaasi.AUTODL_QBT_CATEGORY
+        nyaasi.AUTODL_QBT_CATEGORY = "My Anime"
+        try:
+            _res423 = nyaasi.run_autodl_cycle(dry_run=False, client=cli423, entries_override=_e423, matcher_override=sm, state_path=_st423)
+        finally:
+            nyaasi.AUTODL_QBT_CATEGORY = _prev_cat
+        v40_tests["V423_T02_adopt_existing_infohash_and_409"] = {
+            "passed": bool(r_dup == "already_in_qbt" and _res423.get("ok") is True and _res423.get("error_count") == 0 and _res423.get("already_in_qbt_count") == 2),
+            "r_dup": r_dup,
+            "already_in_qbt_count": _res423.get("already_in_qbt_count"),
+            "error_count": _res423.get("error_count"),
+        }
+    finally:
+        _s409.shutdown(); _s409.server_close()
+        if os.path.exists(_st423): os.remove(_st423)
 
     all_v40_ok = all(v["passed"] for v in v40_tests.values())
     report["v40_all_domains_and_gui_tests"] = {"passed": all_v40_ok, "cases": v40_tests}

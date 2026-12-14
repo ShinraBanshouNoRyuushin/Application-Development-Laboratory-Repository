@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ShinraBanshouNoRyuushin"
             VALUE "FileDescription", "Nyaa.si AniList Control Center (Self-Contained Native Desktop Host)"
-            VALUE "FileVersion", "4.2.2.0"
+            VALUE "FileVersion", "4.2.3.0"
             VALUE "InternalName", "NyaasiControlCenter"
             VALUE "OriginalFilename", "NyaasiControlCenter.exe"
-            VALUE "ProductName", "Nyaa.si AniList qBittorrent Plugin v4.2.2"
-            VALUE "ProductVersion", "4.2.2.0"
+            VALUE "ProductName", "Nyaa.si AniList qBittorrent Plugin v4.2.3"
+            VALUE "ProductVersion", "4.2.3.0"
         END
     END
     BLOCK "VarFileInfo"
