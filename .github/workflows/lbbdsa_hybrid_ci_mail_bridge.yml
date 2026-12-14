@@ -1,0 +1,183 @@
+name: LBBDSA — Hybrid CI Mail Bridge (Windows VM)
+
+on:
+  push:
+    branches:
+      - hybrid-ci-mail-bridge
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hybrid-ci-mail-bridge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lbbdsa-win64:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout Hybrid CI Mail Bridge
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12 (Node 24 Native)
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Dependencies & Generate Dual-Surface Icons
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python generate_icons.py
+
+      - name: Programmatic & Mock IMAP4 IDLE E2E Test Suite
+        shell: pwsh
+        run: |
+          python tests/test_hybrid_bridge.py
+
+      - name: Set Windows VM True Maximum Display Resolution
+        shell: pwsh
+        run: |
+          python - << 'PYEOF'
+          import ctypes
+          from ctypes import wintypes
+
+          class DEVMODEW(ctypes.Structure):
+              _fields_ = [
+                  ("dmDeviceName", wintypes.WCHAR * 32),
+                  ("dmSpecVersion", wintypes.WORD),
+                  ("dmDriverVersion", wintypes.WORD),
+                  ("dmSize", wintypes.WORD),
+                  ("dmDriverExtra", wintypes.WORD),
+                  ("dmFields", wintypes.DWORD),
+                  ("dmPositionX", wintypes.LONG),
+                  ("dmPositionY", wintypes.LONG),
+                  ("dmDisplayOrientation", wintypes.DWORD),
+                  ("dmDisplayFixedOutput", wintypes.DWORD),
+                  ("dmColor", ctypes.c_short),
+                  ("dmDuplex", ctypes.c_short),
+                  ("dmYResolution", ctypes.c_short),
+                  ("dmTTOption", ctypes.c_short),
+                  ("dmCollate", ctypes.c_short),
+                  ("dmFormName", wintypes.WCHAR * 32),
+                  ("dmLogPixels", wintypes.WORD),
+                  ("dmBitsPerPel", wintypes.DWORD),
+                  ("dmPelsWidth", wintypes.DWORD),
+                  ("dmPelsHeight", wintypes.DWORD),
+                  ("dmDisplayFlags", wintypes.DWORD),
+                  ("dmDisplayFrequency", wintypes.DWORD),
+                  ("dmICMMethod", wintypes.DWORD),
+                  ("dmICMIntent", wintypes.DWORD),
+                  ("dmMediaType", wintypes.DWORD),
+                  ("dmDitherType", wintypes.DWORD),
+                  ("dmReserved1", wintypes.DWORD),
+                  ("dmReserved2", wintypes.DWORD),
+                  ("dmPanningWidth", wintypes.DWORD),
+                  ("dmPanningHeight", wintypes.DWORD),
+              ]
+
+          user32 = ctypes.windll.user32
+          user32.SetProcessDPIAware()
+          best = None
+          idx = 0
+          while True:
+              dm = DEVMODEW()
+              dm.dmSize = ctypes.sizeof(DEVMODEW)
+              if not user32.EnumDisplaySettingsW(None, idx, ctypes.byref(dm)):
+                  break
+              if dm.dmBitsPerPel >= 32:
+                  cand = (dm.dmPelsWidth * dm.dmPelsHeight, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, dm)
+                  if best is None or cand[:4] > best[:4]:
+                      best = cand
+              idx += 1
+          if best:
+              _, w, h, hz, dm = best
+              res = user32.ChangeDisplaySettingsExW(None, ctypes.byref(dm), None, 0, None)
+              print(f"WIN_VM_MAX_RES={w}x{h}@{hz}Hz ChangeDisplaySettingsExW={res}")
+          print(f"ACTIVE_DESKTOP={user32.GetSystemMetrics(0)}x{user32.GetSystemMetrics(1)}")
+          PYEOF
+
+      - name: Live Windows VM GUI Capture (Screenshots + MP4 Video) & 0-Orphan Teardown
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path lbbdsa_evidence | Out-Null
+
+          $ff = Start-Process -FilePath "ffmpeg" -ArgumentList @(
+            "-y", "-f", "gdigrab", "-framerate", "10", "-i", "desktop",
+            "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "lbbdsa_evidence/lbbdsa_live_gui.mp4"
+          ) -PassThru -WindowStyle Hidden
+
+          Start-Sleep -Seconds 1
+          $app = Start-Process -FilePath "python" -ArgumentList @("imap_idle_bridge.py", "--demo") -PassThru
+          Start-Sleep -Seconds 4
+
+          python - << 'PYEOF'
+          from PIL import ImageGrab
+          img = ImageGrab.grab()
+          img.save("lbbdsa_evidence/01_dashboard_awake_mode.png")
+          print(f"CAPTURED_PNG_1={img.size[0]}x{img.size[1]}")
+          PYEOF
+
+          Start-Sleep -Seconds 3
+          python - << 'PYEOF'
+          from PIL import ImageGrab
+          img = ImageGrab.grab()
+          img.save("lbbdsa_evidence/02_dashboard_steady_state.png")
+          print(f"CAPTURED_PNG_2={img.size[0]}x{img.size[1]}")
+          PYEOF
+
+          # Strict 0-orphan process-tree teardown
+          & taskkill /F /T /PID $app.Id 2>$null | Out-Null
+          $ff | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
+          if (-not $ff.HasExited) { & taskkill /F /T /PID $ff.Id 2>$null | Out-Null }
+
+          $leftover = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*imap_idle_bridge.py*" }
+          if ($leftover) {
+            throw "Orphan process detected after teardown!"
+          }
+          Write-Host "TEARDOWN_VERIFIED=0_ORPHANS"
+
+      - name: Build Runnable Release Zip & SHA256SUMS
+        shell: pwsh
+        run: |
+          python - << 'PYEOF'
+          import hashlib, zipfile
+          from pathlib import Path
+
+          out_zip = Path("lbbdsa_evidence/Hybrid_CI_Mail_Bridge_v1.0.0.zip")
+          include = [
+              "imap_idle_bridge.py",
+              "generate_icons.py",
+              "requirements.txt",
+              "setup_and_run.bat",
+              "README.md",
+              "assets/bridge_icon.ico",
+              "assets/bridge_icon.png",
+              "extension/manifest.json",
+              "extension/background.js",
+              "extension/content.js",
+              "extension/popup.html",
+              "extension/popup.js",
+              "extension/icons/icon16.png",
+              "extension/icons/icon48.png",
+              "extension/icons/icon128.png",
+              "tests/test_hybrid_bridge.py",
+          ]
+          with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+              for rel in include:
+                  zf.write(rel, f"Hybrid_CI_Mail_Bridge_v1.0.0/{rel}")
+          sha = hashlib.sha256(out_zip.read_bytes()).hexdigest()
+          Path("lbbdsa_evidence/SHA256SUMS.txt").write_text(f"{sha}  Hybrid_CI_Mail_Bridge_v1.0.0.zip\n", encoding="utf-8")
+          print(f"ZIP_SHA256={sha} SIZE={out_zip.stat().st_size}")
+          PYEOF
+
+      - name: Upload LBBDSA Evidence & Release Bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: hybrid-ci-mail-bridge-lbbdsa-win64
+          path: lbbdsa_evidence/
+          if-no-files-found: error

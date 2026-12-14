@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Control Division Bridge</title>
+  <style>
+    body { margin: 0; padding: 14px; width: 320px; background: #0B1020; color: #E2E8F0; font-family: "Segoe UI", sans-serif; }
+    .hdr { color: #00E5FF; font-weight: 700; font-size: 13px; letter-spacing: 0.4px; margin-bottom: 10px; }
+    .card { background: #131B2E; border: 1px solid #1E2B4A; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+    .row { display: flex; justify-content: space-between; font-size: 12px; margin: 4px 0; }
+    .lbl { color: #94A3B8; }
+    .ok { color: #10B981; font-weight: 700; }
+    .warn { color: #F59E0B; font-weight: 700; }
+    .url { font-size: 11px; color: #94A3B8; word-break: break-all; margin-top: 6px; }
+    button { width: 100%; border: 0; border-radius: 6px; padding: 8px 10px; font-weight: 700; font-size: 12px; cursor: pointer; margin-top: 6px; }
+    .btn-primary { background: #00E5FF; color: #041318; }
+    .btn-sec { background: #1E293B; color: #E2E8F0; }
+  </style>
+</head>
+<body>
+  <div class="hdr">CONTROL DIVISION • HYBRID CI BRIDGE</div>
+  <div class="card">
+    <div class="row"><span class="lbl">Local Daemon:</span><span id="wsState" class="warn">Checking...</span></div>
+    <div class="row"><span class="lbl">FIFO Queue:</span><span id="qDepth">0</span></div>
+    <div class="url" id="pinnedUrl">Pinned: —</div>
+  </div>
+  <button class="btn-primary" id="pinBtn">Pin Current Tab as Control Division</button>
+  <button class="btn-sec" id="reconnBtn">Reconnect Local Daemon</button>
+  <script src="popup.js"></script>
+</body>
+</html>
