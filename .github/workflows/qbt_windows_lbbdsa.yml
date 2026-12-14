@@ -487,6 +487,10 @@ jobs:
           Write-Host "[WINSW] Downloaded $winswDst ($szMB MB)"
           "WINSW_EXE=$winswDst" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+          Write-Host "[WINSW-LBBDSA] Verifying pre-XML status returns NOT_INSTALLED (never timestamp)..."
+          $preXmlJson = python "$enginesDir\nyaasi.py" --service status | Out-String
+          Write-Host "[WINSW-LBBDSA] Pre-XML status: $preXmlJson"
+          if ($preXmlJson -notmatch '"state":\s*"NOT_INSTALLED"') { throw "Expected pre-XML NOT_INSTALLED, got: $preXmlJson" }
           Write-Host "[WINSW-LBBDSA] Testing install -> start -> status -> stop -> uninstall on windows-latest..."
           python "$enginesDir\nyaasi.py" --service install
           if ($LASTEXITCODE -ne 0) { throw "WinSW install failed (exit=$LASTEXITCODE)" }

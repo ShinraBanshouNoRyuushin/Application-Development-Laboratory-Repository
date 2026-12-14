@@ -1,4 +1,4 @@
-# Nyaa.si + AniList qBittorrent Plugin `v4.2` + Self-Contained Native Control Center
+# Nyaa.si + AniList qBittorrent Plugin `v4.2.1` + Self-Contained Native Control Center
 
 ## Contents
 - `nyaasi.py` — Zero-dependency Python 3 qBittorrent search plugin (all 6 domains, 74+ configurable user variables (including Auto-Downloader, optional Supersede policy, Auto-Stop Seeding, and WinSW service settings), external `nyaasi_config.json` override support, Windows DPAPI token encryption, SWR parallel cache, inline query operators, 3-gram fast matcher, adaptive rate-limit control, fail-fast UI alarms).

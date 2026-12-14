@@ -1,5 +1,10 @@
 # Changelog
 
+## [v4.2.1] — 2026-12-14
+### Fixed
+- **qBittorrent v5.x Localhost Auth Bypass (`HTTP 204`):** `QBittorrentWebAPIClient.login()` now probes `GET /api/v2/app/version` first (auto-detecting localhost/whitelisted-IP auth bypass without calling `/api/v2/auth/login`) and accepts `HTTP 204 No Content` from `/api/v2/auth/login` as authenticated (#38).
+- **WinSW Pre-XML Status Timestamp Display:** `WinSWServiceManager.get_status()` now returns `NOT_INSTALLED` immediately when `NyaasiAutoDownloaderService.xml` is not yet generated and filters timestamped `FATAL`/`ERROR` diagnostic lines out of status badge parsing (#39).
+
 ## [v4.2-lbbdsa-verified] — 2026-12-14
 - Upgraded `apps/qbittorrent-nyaasi-anilist/nyaasi.py` (`#VERSION: 4.2`) and `NyaasiControlCenter.exe` (`v4.2`) (fixes #34, #35, #36, #37):
   - **Zero-Future-Error AniList Auto-Downloader Engine (#34):** Pure-stdlib daemon (`--daemon` / `--autodl-once`) reusing `AniListTitleMatcher`, Nyaa.si mirror fetcher, DPAPI (`CRYPTPROTECT_LOCAL_MACHINE`) credentials, and canonical Release-Slot ledger `(anilist_id, episode, group, stream_source, codec, audio_profile)` pushing directly to qBittorrent WebUI API (`/api/v2/*`).

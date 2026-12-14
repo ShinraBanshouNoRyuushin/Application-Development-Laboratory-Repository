@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.2" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.2.1" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.2" in html_body
+                "Nyaa.si AniList Control Center v4.2.1" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.2"
+                and doc_res.get("version") == "4.2.1"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.2" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.2.1" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),
@@ -1160,6 +1160,93 @@ def main():
         "passed": bool("<id>NyaasiAutoDownloader</id>" in xml_out and "--daemon" in xml_out and "onfailure" in xml_out and wst["ok"]),
         "state": wst["state"], "service_name": wst["service_name"],
     }
+
+
+    # --- v4.2.1 Tests: Localhost Auth Bypass (HTTP 204 + /api/v2/app/version probe) & WinSW Pre-XML Sanitization ---
+    class _MockQbtBypass204Handler(_hs.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            if self.path == "/api/v2/app/version":
+                self.send_response(200); self.end_headers(); self.wfile.write(b"v5.3.1")
+            elif self.path == "/api/v2/app/webapiVersion":
+                self.send_response(200); self.end_headers(); self.wfile.write(b"2.11.4")
+            elif self.path.startswith("/api/v2/torrents/info"):
+                self.send_response(200); self.end_headers(); self.wfile.write(b"[]")
+            else:
+                self.send_response(404); self.end_headers()
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if n: self.rfile.read(n)
+            if self.path == "/api/v2/auth/login":
+                self.send_response(204); self.end_headers(); return
+            self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+
+    class _MockQbtDirect204LoginHandler(_hs.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            self.send_response(403); self.end_headers()
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if n: self.rfile.read(n)
+            if self.path == "/api/v2/auth/login":
+                self.send_response(204); self.end_headers(); return
+            self.send_response(404); self.end_headers()
+
+    _bsrv = _hs.HTTPServer(("127.0.0.1", 0), _MockQbtBypass204Handler)
+    _bport = _bsrv.server_address[1]
+    _th.Thread(target=_bsrv.serve_forever, daemon=True).start()
+    _dsrv = _hs.HTTPServer(("127.0.0.1", 0), _MockQbtDirect204LoginHandler)
+    _dport = _dsrv.server_address[1]
+    _th.Thread(target=_dsrv.serve_forever, daemon=True).start()
+    try:
+        bcli = nyaasi.QBittorrentWebAPIClient(base_url=f"http://127.0.0.1:{_bport}", username="admin", password="")
+        bconn = bcli.test_connection()
+        dcli = nyaasi.QBittorrentWebAPIClient(base_url=f"http://127.0.0.1:{_dport}", username="admin", password="")
+        dlogin_ok = dcli.login()
+        v40_tests["V421_T01_qbt_webui_localhost_bypass_and_http204"] = {
+            "passed": bool(bconn.get("ok") and bconn.get("qbt_version") == "v5.3.1" and dlogin_ok is True),
+            "bypass_conn": bconn,
+            "direct_204_login": dlogin_ok,
+        }
+    finally:
+        _bsrv.shutdown(); _bsrv.server_close()
+        _dsrv.shutdown(); _dsrv.server_close()
+
+    # WinSW pre-XML guard & timestamped FATAL log-line filter
+    _pre_xml_dir = os.path.join(os.path.dirname(out_report), "test_winsw_pre_xml")
+    os.makedirs(_pre_xml_dir, exist_ok=True)
+    _fake_exe = os.path.join(_pre_xml_dir, "NyaasiAutoDownloaderService.exe")
+    _fake_xml = os.path.join(_pre_xml_dir, "NyaasiAutoDownloaderService.xml")
+    if os.path.exists(_fake_xml):
+        os.remove(_fake_xml)
+    with open(_fake_exe, "wb") as _fx:
+        _fx.write(b"MZ")
+    try:
+        _wm_pre = nyaasi.WinSWServiceManager(base_dir=_pre_xml_dir)
+        _st_pre = _wm_pre.get_status()
+        _parsed_fatal = nyaasi.WinSWServiceManager._parse_winsw_status_output(
+            "2026-12-14 08:39:12,343 FATAL - Unhandled exception\nSystem.IO.FileNotFoundException: Unable to locate xml"
+        )
+        _parsed_run = nyaasi.WinSWServiceManager._parse_winsw_status_output("Started")
+        _parsed_stop = nyaasi.WinSWServiceManager._parse_winsw_status_output("Stopped")
+        _expected_pre = "NOT_INSTALLED" if os.name == "nt" else "UNSUPPORTED"
+        v40_tests["V421_T02_winsw_pre_xml_and_fatal_log_sanitization"] = {
+            "passed": bool(
+                _st_pre.get("state") == _expected_pre
+                and _parsed_fatal == "NOT_INSTALLED"
+                and _parsed_run == "RUNNING"
+                and _parsed_stop == "STOPPED"
+            ),
+            "pre_xml_state": _st_pre.get("state"),
+            "parsed_fatal": _parsed_fatal,
+        }
+    finally:
+        if os.path.exists(_fake_exe):
+            os.remove(_fake_exe)
+        try:
+            os.rmdir(_pre_xml_dir)
+        except OSError:
+            pass
 
     all_v40_ok = all(v["passed"] for v in v40_tests.values())
     report["v40_all_domains_and_gui_tests"] = {"passed": all_v40_ok, "cases": v40_tests}
