@@ -41,7 +41,7 @@ jobs:
       - name: Set Windows VM True Maximum Display Resolution
         shell: pwsh
         run: |
-          python - << 'PYEOF'
+          @'
           import ctypes
           from ctypes import wintypes
 
@@ -98,7 +98,7 @@ jobs:
               res = user32.ChangeDisplaySettingsExW(None, ctypes.byref(dm), None, 0, None)
               print(f"WIN_VM_MAX_RES={w}x{h}@{hz}Hz ChangeDisplaySettingsExW={res}")
           print(f"ACTIVE_DESKTOP={user32.GetSystemMetrics(0)}x{user32.GetSystemMetrics(1)}")
-          PYEOF
+          '@ | python -
 
       - name: Live Windows VM GUI Capture (Screenshots + MP4 Video) & 0-Orphan Teardown
         shell: pwsh
@@ -115,20 +115,20 @@ jobs:
           $app = Start-Process -FilePath "python" -ArgumentList @("imap_idle_bridge.py", "--demo") -PassThru
           Start-Sleep -Seconds 4
 
-          python - << 'PYEOF'
+          @'
           from PIL import ImageGrab
           img = ImageGrab.grab()
           img.save("lbbdsa_evidence/01_dashboard_awake_mode.png")
           print(f"CAPTURED_PNG_1={img.size[0]}x{img.size[1]}")
-          PYEOF
+          '@ | python -
 
           Start-Sleep -Seconds 3
-          python - << 'PYEOF'
+          @'
           from PIL import ImageGrab
           img = ImageGrab.grab()
           img.save("lbbdsa_evidence/02_dashboard_steady_state.png")
           print(f"CAPTURED_PNG_2={img.size[0]}x{img.size[1]}")
-          PYEOF
+          '@ | python -
 
           # Strict 0-orphan process-tree teardown
           & taskkill /F /T /PID $app.Id 2>$null | Out-Null
@@ -144,7 +144,7 @@ jobs:
       - name: Build Runnable Release Zip & SHA256SUMS
         shell: pwsh
         run: |
-          python - << 'PYEOF'
+          @'
           import hashlib, zipfile
           from pathlib import Path
 
@@ -173,7 +173,7 @@ jobs:
           sha = hashlib.sha256(out_zip.read_bytes()).hexdigest()
           Path("lbbdsa_evidence/SHA256SUMS.txt").write_text(f"{sha}  Hybrid_CI_Mail_Bridge_v1.0.0.zip\n", encoding="utf-8")
           print(f"ZIP_SHA256={sha} SIZE={out_zip.stat().st_size}")
-          PYEOF
+          '@ | python -
 
       - name: Upload LBBDSA Evidence & Release Bundle
         uses: actions/upload-artifact@v7
