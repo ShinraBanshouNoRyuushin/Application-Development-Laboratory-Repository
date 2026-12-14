@@ -30,7 +30,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements.txt imageio-ffmpeg
           python generate_icons.py
 
       - name: Programmatic & Mock IMAP4 IDLE E2E Test Suite
@@ -104,10 +104,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path lbbdsa_evidence | Out-Null
+          $ffmpegExe = python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+          Write-Host "FFMPEG_EXE=$ffmpegExe"
 
-          $ff = Start-Process -FilePath "ffmpeg" -ArgumentList @(
+          $ff = Start-Process -FilePath $ffmpegExe -ArgumentList @(
             "-y", "-f", "gdigrab", "-framerate", "10", "-i", "desktop",
-            "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-t", "10", "-c:v", "libx264", "-pix_fmt", "yuv420p",
             "lbbdsa_evidence/lbbdsa_live_gui.mp4"
           ) -PassThru -WindowStyle Hidden
 
