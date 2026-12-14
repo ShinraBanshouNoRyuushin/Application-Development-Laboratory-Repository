@@ -429,6 +429,11 @@ jobs:
           [Preferences]
           General\Locale=en
           Search\SearchEnabled=true
+          WebUI\Enabled=true
+          WebUI\Address=127.0.0.1
+          WebUI\Port=8080
+          WebUI\LocalHostAuth=false
+          WebUI\CSRFProtection=true
 
           [GUI]
           MainWindow\SearchTabEnabled=true
@@ -583,10 +588,24 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $outDir = (Resolve-Path "lbbdsa_out").Path
-          powershell -ExecutionPolicy Bypass -File apps\qbittorrent-nyaasi-anilist\scripts\run_qbt_gui_lbbdsa.ps1 -QbtExe "$env:QBT_ROOT\qbittorrent.exe" -OutDir $outDir -GuiExe "$env:QBT_ENGINES_DIR\NyaasiControlCenter.exe"
+          # Ensure WebUI is enabled in qBittorrent.ini even when restored from cache
+          $iniFile = Join-Path $env:QBT_ROOT "profile\qBittorrent\config\qBittorrent.ini"
+          if (Test-Path $iniFile) {
+            $iniTxt = Get-Content -Path $iniFile -Raw
+            if ($iniTxt -notmatch "WebUI\\Enabled=true") {
+              $iniTxt = $iniTxt -replace "\[Preferences\]", "[Preferences]`nWebUI\Enabled=true`nWebUI\Address=127.0.0.1`nWebUI\Port=8080`nWebUI\LocalHostAuth=false`nWebUI\CSRFProtection=true"
+              Set-Content -Path $iniFile -Value $iniTxt -Encoding UTF8
+            }
+          }
+          powershell -ExecutionPolicy Bypass -File apps\qbittorrent-nyaasi-anilist\scripts\run_qbt_gui_lbbdsa.ps1 -QbtExe "$env:QBT_ROOT\qbittorrent.exe" -OutDir $outDir -GuiExe "$env:QBT_ENGINES_DIR\NyaasiControlCenter.exe" -EnginesDir "$env:QBT_ENGINES_DIR"
           $logFile = Join-Path $env:QBT_ENGINES_DIR "nyaasi_plugin.log"
           if (Test-Path $logFile) {
             Copy-Item -Path $logFile -Destination (Join-Path $outDir "nyaasi_plugin.log") -Force
+          }
+          $logsDir = Join-Path $env:QBT_ENGINES_DIR "logs"
+          if (Test-Path $logsDir) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $outDir "logs") | Out-Null
+            Copy-Item -Path (Join-Path $logsDir "nyaasi_log_*.log") -Destination (Join-Path $outDir "logs") -Force -ErrorAction SilentlyContinue
           }
           $mp4 = Join-Path $outDir "qbt_lbbdsa_gui_recording.mp4"
           if (-not (Test-Path $mp4) -or ((Get-Item $mp4).Length -lt 50000)) {

@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.3.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.4.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.3.0" in html_body
+                "Nyaa.si AniList Control Center v4.4.0" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.3.0"
+                and doc_res.get("version") == "4.4.0"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.3.0" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.4.0" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),
@@ -1468,6 +1468,45 @@ def main():
     v40_tests["V430_T03_download_manager_ui_columns_multisort_search"] = {
         "passed": len(_dm_missing) == 0,
         "missing_tokens": _dm_missing,
+    }
+
+    # --- v4.4.0 Tests: Windows Instant Replay 1:1 LogHub (Discrete File, CRC32 #CHECKPOINT, Per-Level Rings & ZIP Export) ---
+    import zipfile as _zf
+    import io as _io
+    nyaasi.configure_logging("TRACE")
+    nyaasi.logger.trace("[V440] trace line")
+    nyaasi.logger.info("[V440] info line")
+    nyaasi.logger.warning("[V440] warn line")
+    nyaasi.logger.error("[V440] err line")
+    nyaasi._LOG_HUB.flush_and_checkpoint()
+    _vrep = nyaasi.verify_log_file()
+    v40_tests["V440_T01_loghub_discrete_file_and_crc32_checkpoint"] = {
+        "passed": bool(
+            _vrep.get("ok") is True
+            and _vrep.get("checkpoints", 0) >= 1
+            and _vrep.get("checkpoint_failures", 0) == 0
+            and _vrep.get("nul_bytes", 0) == 0
+            and "nyaasi_log_" in os.path.basename(_vrep.get("path", ""))
+        ),
+        "verify_report": _vrep,
+    }
+    _inm, _ibytes, _ict = nyaasi._LOG_HUB.export_logs_by_levels(["ERROR", "WARNING", "INFO", "TRACE"], mode="individual", archive=True)
+    _anm, _abytes, _act = nyaasi._LOG_HUB.export_logs_by_levels(["ERROR", "WARNING"], mode="accumulated", archive=True)
+    with _zf.ZipFile(_io.BytesIO(_ibytes)) as _z1:
+        _ifiles = _z1.namelist()
+    with _zf.ZipFile(_io.BytesIO(_abytes)) as _z2:
+        _afiles = _z2.namelist()
+    _q_err = nyaasi._LOG_HUB.query_entries(levels="ERROR", tail=50)
+    v40_tests["V440_T02_loghub_per_level_rings_and_export_zip"] = {
+        "passed": bool(len(_ifiles) == 4 and len(_afiles) == 1 and any("[V440] err line" in e["msg"] for e in _q_err["entries"])),
+        "individual_files": _ifiles,
+        "accumulated_files": _afiles,
+    }
+    _lh_tokens = ["Filter Levels v", "Export Levels v", "Verify CRC32", "/api/logs/verify", "/api/logs/export-levels", "const esc = s => escapeHtml(s);"]
+    _lh_missing = [tok for tok in _lh_tokens if tok not in html_body]
+    v40_tests["V440_T03_gui_loghub_filter_export_popovers"] = {
+        "passed": len(_lh_missing) == 0,
+        "missing_tokens": _lh_missing,
     }
 
     all_v40_ok = all(v["passed"] for v in v40_tests.values())

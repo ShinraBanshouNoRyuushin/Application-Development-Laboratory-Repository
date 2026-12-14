@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$QbtExe,
     [Parameter(Mandatory=$true)][string]$OutDir,
-    [string]$GuiExe = ""
+    [string]$GuiExe = "",
+    [string]$EnginesDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,6 +17,7 @@ using System.Runtime.InteropServices;
 public class Win32Helper {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
     public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
@@ -111,10 +113,12 @@ try {
     Run-QbtSearch $hwnd "subsplease 1080p -al -f 05-11-2026 -t 01-11-2026" 18 (Join-Path $OutDir "05_qbt_deep_30d_bisect_al.png")
     Run-QbtSearch $hwnd "subsplease 1080p -f 99-99-2026" 6 (Join-Path $OutDir "06_qbt_alarm_invalid_date.png")
 
-    & taskkill /F /T /IM qbittorrent.exe 2>$null | Out-Null
+    # Switch qBittorrent back to Transfers tab (keep qBittorrent LIVE with WebUI active for Side-by-Side Download LBBDSA!)
+    [Win32Helper]::SetForegroundWindow($hwnd) | Out-Null
+    [Win32Helper]::LeftClick(50, 100)
     Start-Sleep -Seconds 2
 
-    # PART B: Live Self-Contained Native Desktop Control Center (NyaasiControlCenter.exe — ZERO Browser!)
+    # PART B: Live Self-Contained Native Desktop Control Center + Side-by-Side Live qBittorrent Download LBBDSA
     if ($GuiExe -and (Test-Path $GuiExe)) {
         Write-Host "[GUI] Launching self-contained native NyaasiControlCenter.exe: $GuiExe"
         $guiProc = Start-Process -FilePath $GuiExe -PassThru
@@ -156,6 +160,40 @@ try {
         [Win32Helper]::LeftClick(110, 456)
         Start-Sleep -Seconds 2
         Capture-Screen (Join-Path $OutDir "12_gui_centralized_logs.png")
+
+        # PART C: True Side-by-Side Pixel-to-Pixel Live qBittorrent (Left 960x1040) vs NyaasiControlCenter (Right 960x1040)
+        if ($EnginesDir -and (Test-Path $EnginesDir)) {
+            $sbsScript = Join-Path $PSScriptRoot "verify_sbs_live_qbt.py"
+            $sbsJson = Join-Path $OutDir "lbbdsa_sbs_feature_matrix.json"
+            if (Test-Path $sbsScript) {
+                Write-Host "[SBS] Running live end-to-end qBittorrent connection, download & full-feature verification..."
+                & python $sbsScript --engines-dir $EnginesDir --out-json $sbsJson --qbt-url "http://127.0.0.1:8080" --category "My Anime"
+                if ($LASTEXITCODE -ne 0) { throw "verify_sbs_live_qbt.py failed with exit code $LASTEXITCODE" }
+            }
+        }
+
+        $scr = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        $halfW = [int]($scr.Width / 2)
+        $fullH = [int]$scr.Height
+        Write-Host "[SBS] Tiling qBittorrent (0,0,${halfW}x${fullH}) SIDE-BY-SIDE with NyaasiControlCenter (${halfW},0,${halfW}x${fullH})..."
+        [Win32Helper]::ShowWindow($hwnd, 9) | Out-Null
+        [Win32Helper]::ShowWindow($ghwnd, 9) | Out-Null
+        Start-Sleep -Milliseconds 400
+        [Win32Helper]::MoveWindow($hwnd, 0, 0, $halfW, $fullH, $true) | Out-Null
+        [Win32Helper]::MoveWindow($ghwnd, $halfW, 0, $halfW, $fullH, $true) | Out-Null
+        [Win32Helper]::SetForegroundWindow($hwnd) | Out-Null
+        [Win32Helper]::SetForegroundWindow($ghwnd) | Out-Null
+        Start-Sleep -Seconds 2
+
+        # Click Download Manager tab on right-half NyaasiControlCenter (x = halfW + 110, y = 195) to refresh live torrents
+        [Win32Helper]::LeftClick($halfW + 110, 195)
+        Start-Sleep -Seconds 4
+        Capture-Screen (Join-Path $OutDir "13_sbs_qbt_vs_download_manager.png")
+
+        # Click Centralized Logs tab on right-half NyaasiControlCenter (x = halfW + 110, y = 456)
+        [Win32Helper]::LeftClick($halfW + 110, 456)
+        Start-Sleep -Seconds 3
+        Capture-Screen (Join-Path $OutDir "14_sbs_qbt_vs_logs.png")
 
         & taskkill /F /T /IM NyaasiControlCenter.exe 2>$null | Out-Null
         Start-Sleep -Seconds 2
