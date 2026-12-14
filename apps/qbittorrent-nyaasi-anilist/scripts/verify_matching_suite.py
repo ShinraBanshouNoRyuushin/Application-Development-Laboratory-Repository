@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.1" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.2" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.1" in html_body
+                "Nyaa.si AniList Control Center v4.2" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.1"
+                and doc_res.get("version") == "4.2"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.1" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.2" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),

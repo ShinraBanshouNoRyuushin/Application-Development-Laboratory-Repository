@@ -1,5 +1,12 @@
 # Changelog
 
+## [v4.2-lbbdsa-verified] — 2026-12-14
+- Upgraded `apps/qbittorrent-nyaasi-anilist/nyaasi.py` (`#VERSION: 4.2`) and `NyaasiControlCenter.exe` (`v4.2`) (fixes #34, #35, #36, #37):
+  - **Zero-Future-Error AniList Auto-Downloader Engine (#34):** Pure-stdlib daemon (`--daemon` / `--autodl-once`) reusing `AniListTitleMatcher`, Nyaa.si mirror fetcher, DPAPI (`CRYPTPROTECT_LOCAL_MACHINE`) credentials, and canonical Release-Slot ledger `(anilist_id, episode, group, stream_source, codec, audio_profile)` pushing directly to qBittorrent WebUI API (`/api/v2/*`).
+  - **Optional Automatic Supersede & Cleanup Policy (#35):** Strictly **OPTIONAL** (`AUTODL_SUPERSEDE_ENABLED = False` by default) in `nyaasi_config.json` and `NyaasiControlCenter` GUI, supporting `quarantine` (`_Superseded`), `tag_only`, and `delete` when enabled while leaving prior torrents untouched when disabled.
+  - **Auto-Stop Seeding Policy (#36):** Automatically detects seeding states (`uploading`, `stalledUP`, `queuedUP`, `forcedUP`, `checkingUP`) via qBittorrent WebUI API and invokes `/api/v2/torrents/stop` (with automatic qBittorrent v4 `/api/v2/torrents/pause` fallback), plus a 1-click `Stop All Seeds Now` action in the GUI.
+  - **Integrated WinSW Windows Service Manager (#37):** Built directly into `NyaasiControlCenter.exe` (`Auto-DL & WinSW` tab: Install, Start, Stop, Restart, Uninstall, Refresh, auto-generated `NyaasiAutoDownloaderService.xml`, UAC elevation) and bundled with official `WinSW-x64.exe` (`v2.15.0`) as `NyaasiAutoDownloaderService.exe`.
+
 ## [v3.3-lbbdsa-verified] — 2026-12-06
 - Hardened `apps/qbittorrent-nyaasi-anilist/nyaasi.py` (`v3.3`): routed single-word Latin titles (`Another`, `Monster`, `Orange`, `Gate`, etc.) into exact-only head/segment matching (`[exact-word]`) to eliminate multi-word isekai substring collisions (#5).
 - Verified 12/12 Windows qBittorrent `v5.3.1` LBBDSA stress scenarios (471 live torrents, 0 FP / 0 FN) and removed stale root report from `Master`.

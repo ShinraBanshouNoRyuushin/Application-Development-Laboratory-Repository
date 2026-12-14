@@ -1,8 +1,10 @@
-# Nyaa.si + AniList qBittorrent Plugin `v4.0` + Self-Contained Native Control Center
+# Nyaa.si + AniList qBittorrent Plugin `v4.2` + Self-Contained Native Control Center
 
 ## Contents
-- `nyaasi.py` — Zero-dependency Python 3 qBittorrent search plugin (all 6 domains, 55 configurable user variables, external `nyaasi_config.json` override support, Windows DPAPI token encryption, SWR parallel cache, inline query operators, 3-gram fast matcher, adaptive rate-limit control, fail-fast UI alarms).
+- `nyaasi.py` — Zero-dependency Python 3 qBittorrent search plugin (all 6 domains, 74+ configurable user variables (including Auto-Downloader, optional Supersede policy, Auto-Stop Seeding, and WinSW service settings), external `nyaasi_config.json` override support, Windows DPAPI token encryption, SWR parallel cache, inline query operators, 3-gram fast matcher, adaptive rate-limit control, fail-fast UI alarms).
 - `NyaasiControlCenter.exe` — 100% self-contained native Windows desktop Control Center GUI (Win32 C++20 + OS WebView2, zero external web browser required) managing all 55 settings, live `--test` Title Debugger, 1-click `--doctor` Diagnostics, AniList Sync, and a live Centralized Log Viewer (`nyaasi_plugin.log`).
+
+- `NyaasiAutoDownloaderService.exe` — Official WinSW (`v2.15.0`) Windows Service wrapper managed directly inside `NyaasiControlCenter.exe` (`Auto-DL & WinSW` tab) for zero-future-error background AniList Auto-Downloading and Auto-Stop Seeding.
 
 ## Quick Setup
 1. **Install Plugin in qBittorrent:** Place `nyaasi.py` into qBittorrent's Search Plugins (`Search` tab -> `Search plugins...` -> `Install a new one` -> `Local file`, or copy into `%APPDATA%\qBittorrent\nova3\engines\`).
