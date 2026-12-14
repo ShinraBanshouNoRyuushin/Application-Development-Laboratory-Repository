@@ -1,5 +1,11 @@
 # Changelog
 
+## [v4.2.2] — 2026-12-14
+### Fixed
+- **Crash-Proof Auto-DL Logging & ThreadingHTTPServer:** `run_autodl_cycle()` now logs start, early-return reasons, per-torrent WebUI failures, and completion summaries directly to `nyaasi_plugin.log`, catches per-torrent errors cleanly instead of crashing `/api/autodl/run`, and upgrades Control Center to `ThreadingHTTPServer` (#40).
+- **qBittorrent v5.x CSRF Headers:** `QBittorrentWebAPIClient._request()` now sends `Origin` and `Referer` matching `AUTODL_QBT_URL` so qBittorrent v5.x CSRF protection never rejects `POST /api/v2/torrents/add` or `/stop` with `HTTP 403` (#41).
+- **GUI Error Toast Visibility:** `runAutoDlNow()` now displays the exact `res.error` reason in the red toast notification when `!res.ok` (#42).
+
 ## [v4.2.1] — 2026-12-14
 ### Fixed
 - **qBittorrent v5.x Localhost Auth Bypass (`HTTP 204`):** `QBittorrentWebAPIClient.login()` now probes `GET /api/v2/app/version` first (auto-detecting localhost/whitelisted-IP auth bypass without calling `/api/v2/auth/login`) and accepts `HTTP 204 No Content` from `/api/v2/auth/login` as authenticated (#38).

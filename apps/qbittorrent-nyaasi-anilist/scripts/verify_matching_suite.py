@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.2.1" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.2.2" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.2.1" in html_body
+                "Nyaa.si AniList Control Center v4.2.2" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.2.1"
+                and doc_res.get("version") == "4.2.2"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.2.1" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.2.2" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),
@@ -1247,6 +1247,63 @@ def main():
             os.rmdir(_pre_xml_dir)
         except OSError:
             pass
+
+
+    # --- v4.2.2 Tests: CSRF Origin/Referer Headers, Crash-Proof Auto-DL Error Capture & GUI Toast ---
+    _csrf_seen = {"origin": "", "referer": ""}
+    class _MockQbtCsrfHandler(_hs.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            if self.path == "/api/v2/app/version":
+                self.send_response(200); self.end_headers(); self.wfile.write(b"v5.3.1")
+            elif self.path.startswith("/api/v2/torrents/info"):
+                self.send_response(200); self.end_headers(); self.wfile.write(b"[]")
+            else:
+                self.send_response(404); self.end_headers()
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if n: self.rfile.read(n)
+            _csrf_seen["origin"] = self.headers.get("Origin", "")
+            _csrf_seen["referer"] = self.headers.get("Referer", "")
+            if not _csrf_seen["origin"] or not _csrf_seen["referer"]:
+                self.send_response(403); self.end_headers(); self.wfile.write(b"CSRF Forbidden"); return
+            self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+
+    _csrv = _hs.HTTPServer(("127.0.0.1", 0), _MockQbtCsrfHandler)
+    _cport = _csrv.server_address[1]
+    _th.Thread(target=_csrv.serve_forever, daemon=True).start()
+    try:
+        ccli = nyaasi.QBittorrentWebAPIClient(base_url=f"http://127.0.0.1:{_cport}", username="admin", password="")
+        add_ok = ccli.add_torrent("magnet:?xt=urn:btih:" + "d"*40, category="My Anime")
+        v40_tests["V422_T01_qbt_csrf_origin_referer_headers"] = {
+            "passed": bool(add_ok and _csrf_seen["origin"] == f"http://127.0.0.1:{_cport}" and _csrf_seen["referer"] == f"http://127.0.0.1:{_cport}/"),
+            "seen": dict(_csrf_seen),
+        }
+    finally:
+        _csrv.shutdown(); _csrv.server_close()
+
+    # Verify per-torrent WebUI failure is captured cleanly into errors[] instead of crashing run_autodl_cycle
+    class _FailingClient:
+        def add_torrent(self, *a, **kw):
+            raise RuntimeError("Simulated WebUI 403 Forbidden")
+        def stop_all_seeding_torrents(self):
+            return {"ok": True, "stopped_count": 0}
+    _err_state = os.path.join(os.path.dirname(out_report), "test_autodl_err_state.json")
+    if os.path.exists(_err_state): os.remove(_err_state)
+    try:
+        _e_fail = [{"name": "[Erai-raws] Ao no Hako Season 2 - 10 [1080p NF WEB-DL AVC EAC3][MultiSub][0E3FA497].mkv", "link": "magnet:?xt=urn:btih:" + "e"*40, "pub_date": 1797200000}]
+        _rf = nyaasi.run_autodl_cycle(dry_run=False, client=_FailingClient(), entries_override=_e_fail, matcher_override=sm, state_path=_err_state)
+        v40_tests["V422_T02_autodl_crash_proof_error_capture"] = {
+            "passed": bool(_rf.get("ok") is False and _rf.get("error_count") == 1 and "Simulated WebUI 403 Forbidden" in str(_rf.get("error") or "")),
+            "error_count": _rf.get("error_count"),
+            "error": _rf.get("error"),
+        }
+    finally:
+        if os.path.exists(_err_state): os.remove(_err_state)
+
+    v40_tests["V422_T03_gui_error_toast_displays_res_error"] = {
+        "passed": bool("Auto-DL failed: " in html_body and "res.error" in html_body),
+    }
 
     all_v40_ok = all(v["passed"] for v in v40_tests.values())
     report["v40_all_domains_and_gui_tests"] = {"passed": all_v40_ok, "cases": v40_tests}
