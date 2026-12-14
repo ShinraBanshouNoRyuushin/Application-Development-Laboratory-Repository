@@ -20,6 +20,10 @@ on:
         description: "Mark release as prerelease (true/false)"
         required: false
         default: "false"
+      mode:
+        description: "Workflow mode (full or before_fix_repro)"
+        required: false
+        default: "full"
 
 permissions:
   contents: write
@@ -31,7 +35,225 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  before-fix-repro:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'before_fix_repro'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Target Branch
+        uses: actions/checkout@v7
+        with:
+          ref: qbittorrent-nyaasi-anilist
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Verify ffmpeg for Mandatory MP4 Video Capture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --no-progress -y
+          }
+          ffmpeg -version | Select-Object -First 1
+
+      - name: Enforce Windows VM True Max Display Resolution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinDisplayMaxRepro {
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              public struct DEVMODEW {
+                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+                  public ushort dmSpecVersion; public ushort dmDriverVersion;
+                  public ushort dmSize; public ushort dmDriverExtra; public uint dmFields;
+                  public int dmPositionX; public int dmPositionY;
+                  public uint dmDisplayOrientation; public uint dmDisplayFixedOutput;
+                  public short dmColor; public short dmDuplex; public short dmYResolution;
+                  public short dmTTOption; public short dmCollate;
+                  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+                  public ushort dmLogPixels; public uint dmBitsPerPel;
+                  public uint dmPelsWidth; public uint dmPelsHeight;
+                  public uint dmDisplayFlags; public uint dmDisplayFrequency;
+                  public uint dmICMMethod; public uint dmICMIntent; public uint dmMediaType;
+                  public uint dmDitherType; public uint dmReserved1; public uint dmReserved2;
+                  public uint dmPanningWidth; public uint dmPanningHeight;
+              }
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+              public static extern bool EnumDisplaySettingsW(IntPtr dev, int modeNum, ref DEVMODEW dm);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+              public static extern int ChangeDisplaySettingsExW(IntPtr dev, ref DEVMODEW dm, IntPtr hwnd, uint flags, IntPtr lParam);
+              public const int ENUM_CURRENT_SETTINGS = -1;
+              public const uint CDS_UPDATEREGISTRY = 0x00000001;
+              public const uint DM_BITSPERPEL = 0x00040000;
+              public const uint DM_PELSWIDTH = 0x00080000;
+              public const uint DM_PELSHEIGHT = 0x00100000;
+              public const uint DM_DISPLAYFREQUENCY = 0x00400000;
+          }
+          '@
+          $dm = New-Object WinDisplayMaxRepro+DEVMODEW
+          $dm.dmSize = [uint16][System.Runtime.InteropServices.Marshal]::SizeOf($dm)
+          $best = $null; $bestArea = [uint64]0
+          for ($m = 0; [WinDisplayMaxRepro]::EnumDisplaySettingsW([IntPtr]::Zero, $m, [ref]$dm); $m++) {
+              $area = [uint64]$dm.dmPelsWidth * [uint64]$dm.dmPelsHeight
+              if ($area -gt $bestArea -or ($area -eq $bestArea -and $best -ne $null -and $dm.dmBitsPerPel -ge $best.dmBitsPerPel -and $dm.dmDisplayFrequency -ge $best.dmDisplayFrequency)) {
+                  $best = $dm; $bestArea = $area
+              }
+              $dm = New-Object WinDisplayMaxRepro+DEVMODEW
+              $dm.dmSize = [uint16][System.Runtime.InteropServices.Marshal]::SizeOf($dm)
+          }
+          if ($null -eq $best) { throw 'FATAL: EnumDisplaySettingsW returned zero display modes.' }
+          $best.dmFields = [WinDisplayMaxRepro]::DM_PELSWIDTH -bor [WinDisplayMaxRepro]::DM_PELSHEIGHT -bor [WinDisplayMaxRepro]::DM_BITSPERPEL -bor [WinDisplayMaxRepro]::DM_DISPLAYFREQUENCY
+          $rc = [WinDisplayMaxRepro]::ChangeDisplaySettingsExW([IntPtr]::Zero, [ref]$best, [IntPtr]::Zero, [WinDisplayMaxRepro]::CDS_UPDATEREGISTRY, [IntPtr]::Zero)
+          $cur = New-Object WinDisplayMaxRepro+DEVMODEW
+          $cur.dmSize = [uint16][System.Runtime.InteropServices.Marshal]::SizeOf($cur)
+          [void][WinDisplayMaxRepro]::EnumDisplaySettingsW([IntPtr]::Zero, [WinDisplayMaxRepro]::ENUM_CURRENT_SETTINGS, [ref]$cur)
+          Write-Host "[DISPLAY] Active: $($cur.dmPelsWidth)x$($cur.dmPelsHeight)@$($cur.dmDisplayFrequency)Hz"
+          if ($cur.dmPelsWidth -lt $best.dmPelsWidth -or $cur.dmPelsHeight -lt $best.dmPelsHeight) { throw "Active resolution below max!" }
+
+      - name: Reproduce v4.2 Defects on Windows VM (HTTP 204 Localhost Bypass + WinSW Pre-XML Timestamp)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $reproDir = "C:\repro_v42"
+          $outDir = (New-Item -ItemType Directory -Force -Path "repro_out").FullName
+          New-Item -ItemType Directory -Force -Path $reproDir | Out-Null
+
+          $zipPath = "$reproDir\v42.zip"
+          Invoke-WebRequest -Uri "https://github.com/ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository/releases/download/v4.2-lbbdsa-verified/nyaasi_anilist_plugin_v4_2.zip" -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath $reproDir -Force
+          Remove-Item -Force $zipPath
+
+          if (Test-Path "$reproDir\NyaasiAutoDownloaderService.xml") { Remove-Item -Force "$reproDir\NyaasiAutoDownloaderService.xml" }
+
+          @{
+            AUTODL_ENABLED = $true
+            AUTODL_QBT_URL = "http://127.0.0.1:5005"
+            AUTODL_QBT_USERNAME = "admin"
+            AUTODL_QBT_PASSWORD = ""
+            AUTODL_QBT_CATEGORY = "My Anime"
+            AUTODL_SUPERSEDE_ENABLED = $false
+            AUTODL_STOP_SEEDING_ENABLED = $true
+          } | ConvertTo-Json | Set-Content -Path "$reproDir\nyaasi_config.json" -Encoding UTF8
+
+          @'
+          import http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              def log_message(self, *a): pass
+              def do_POST(self):
+                  ln = int(self.headers.get("Content-Length", "0") or "0")
+                  if ln: self.rfile.read(ln)
+                  if self.path == "/api/v2/auth/login":
+                      self.send_response(204)
+                      self.end_headers()
+                      return
+                  self.send_response(200); self.end_headers(); self.wfile.write(b"Ok.")
+              def do_GET(self):
+                  if self.path == "/api/v2/app/version":
+                      self.send_response(200); self.end_headers(); self.wfile.write(b"v5.3.1")
+                  elif self.path == "/api/v2/app/webapiVersion":
+                      self.send_response(200); self.end_headers(); self.wfile.write(b"2.11.4")
+                  elif self.path.startswith("/api/v2/torrents/info"):
+                      self.send_response(200); self.end_headers(); self.wfile.write(b"[]")
+                  else:
+                      self.send_response(404); self.end_headers()
+          http.server.HTTPServer(("127.0.0.1", 5005), H).serve_forever()
+          '@ | Set-Content -Path "$reproDir\mock_qbt_204.py" -Encoding UTF8
+          $mockProc = Start-Process -FilePath "python" -ArgumentList "`"$reproDir\mock_qbt_204.py`"" -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 2
+
+          $progOut = python -c "import sys, json; sys.path.insert(0, r'C:\repro_v42'); import nyaasi; c=nyaasi.QBittorrentWebAPIClient(); w=nyaasi.WinSWServiceManager(base_dir=r'C:\repro_v42'); print(json.dumps({'webui_test': c.test_connection(), 'winsw_status': w.get_status()}, indent=2))"
+          $progOut | Set-Content -Path "$outDir\before_fix_repro.json" -Encoding UTF8
+          Write-Host "[REPRO-JSON] $progOut"
+
+          $videoPath = Join-Path $outDir "before_fix_repro.mp4"
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = (Get-Command ffmpeg).Source
+          $psi.Arguments = "-y -f gdigrab -framerate 4 -i desktop -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264 -preset ultrafast -crf 26 -pix_fmt yuv420p -movflags +faststart `"$videoPath`""
+          $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
+          $ffmpegProc = [System.Diagnostics.Process]::Start($psi)
+          Start-Sleep -Seconds 2
+
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class ReproWin32 {
+              [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+              [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+              [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+              [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+              public static void Click(int x, int y) {
+                  SetCursorPos(x, y); System.Threading.Thread.Sleep(150);
+                  mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(80);
+                  mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+              }
+          }
+          "@
+          try {
+              $guiProc = Start-Process -FilePath "$reproDir\NyaasiControlCenter.exe" -WorkingDirectory $reproDir -PassThru
+              $ghwnd = [IntPtr]::Zero
+              for ($i = 0; $i -lt 60; $i++) {
+                  Start-Sleep -Milliseconds 500
+                  $guiProc.Refresh()
+                  if ($guiProc.MainWindowHandle -ne [IntPtr]::Zero) { $ghwnd = $guiProc.MainWindowHandle; break }
+              }
+              [ReproWin32]::ShowWindow($ghwnd, 3) | Out-Null
+              [ReproWin32]::SetForegroundWindow($ghwnd) | Out-Null
+              Start-Sleep -Seconds 7
+              [ReproWin32]::Click(110, 155)
+              Start-Sleep -Seconds 3
+              [ReproWin32]::Click(1135, 282)
+              Start-Sleep -Seconds 3
+              $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+              $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+              $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+              $bmp.Save((Join-Path $outDir "before_fix_repro.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+              $gfx.Dispose(); $bmp.Dispose()
+              Write-Host "[REPRO] Captured before_fix_repro.png ($($bounds.Width)x$($bounds.Height))"
+          } finally {
+              & taskkill /F /T /IM NyaasiControlCenter.exe 2>$null | Out-Null
+              if ($mockProc -and -not $mockProc.HasExited) { Stop-Process -Id $mockProc.Id -Force -ErrorAction SilentlyContinue }
+              if ($ffmpegProc -and -not $ffmpegProc.HasExited) {
+                  $ffmpegProc.StandardInput.WriteLine("q"); $ffmpegProc.StandardInput.Flush()
+                  if (-not $ffmpegProc.WaitForExit(10000)) { $ffmpegProc.Kill() }
+              }
+          }
+
+      - name: Upload Before-Fix Reproduction Evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: before-fix-v42-repro
+          path: repro_out/
+
+      - name: Hard Compliance Gate (Resolution, PATH & Zero-Annotation Enforcer)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Windows.Forms
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          if ($b.Width -lt 1920 -or $b.Height -lt 1080) { throw "Resolution $($b.Width)x$($b.Height) < 1920x1080" }
+          if (-not ((Get-Command 7z -ErrorAction SilentlyContinue) -or (Test-Path 'C:\Program Files\7-Zip\7z.exe'))) { throw "7z missing" }
+          $hdr = @{ Authorization = "Bearer $($env:GH_TOKEN)"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'Hard-Compliance-Gate' }
+          $jobsResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)/jobs?per_page=100" -Headers $hdr
+          foreach ($j in $jobsResp.jobs) {
+            $anns = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/check-runs/$($j.id)/annotations?per_page=100" -Headers $hdr
+            $bad = @($anns | Where-Object { $_.annotation_level -in @('warning','failure') })
+            if ($bad.Count -gt 0) { throw "Detected $($bad.Count) annotations" }
+          }
+          Write-Host "[GATE PASS] Before-Fix Repro Hard Compliance Gate passed ($($b.Width)x$($b.Height), 7z OK, 0 annotations)"
+
   windows-qbt-lbbdsa:
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'before_fix_repro'
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -195,7 +417,7 @@ jobs:
           $enginesDir = "$novaDir\engines"
           New-Item -ItemType Directory -Force -Path $cfgDir, $enginesDir | Out-Null
 
-          $verMatch = Select-String -Path "apps\qbittorrent-nyaasi-anilist\nyaasi.py" -Pattern '^#VERSION:\s*([0-9]+\.[0-9]+)' | Select-Object -First 1
+          $verMatch = Select-String -Path "apps\qbittorrent-nyaasi-anilist\nyaasi.py" -Pattern '^#VERSION:\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)' | Select-Object -First 1
           $pluginVer = if ($verMatch) { $verMatch.Matches[0].Groups[1].Value } else { "4.1" }
           $pluginVerUnder = $pluginVer.Replace(".", "_")
           Write-Host "[PLUGIN] Detected nyaasi.py version: $pluginVer"
