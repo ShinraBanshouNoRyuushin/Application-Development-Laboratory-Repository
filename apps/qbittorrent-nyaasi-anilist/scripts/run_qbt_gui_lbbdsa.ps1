@@ -87,8 +87,9 @@ if ($ffmpegCmd) {
 
 try {
     # PART A: Live Windows qBittorrent v5.3.1 GUI Verification
-    Write-Host "[GUI] Launching portable Windows qBittorrent: $QbtExe"
-    $proc = Start-Process -FilePath $QbtExe -PassThru
+    $qbtProfileDir = Join-Path (Split-Path -Parent $QbtExe) "profile"
+    Write-Host "[GUI] Launching portable Windows qBittorrent: $QbtExe --profile=$qbtProfileDir"
+    $proc = Start-Process -FilePath $QbtExe -ArgumentList "--profile=`"$qbtProfileDir`"" -PassThru
     $hwnd = [IntPtr]::Zero
     for ($i = 0; $i -lt 90; $i++) {
         Start-Sleep -Milliseconds 500
@@ -100,7 +101,27 @@ try {
 
     [Win32Helper]::ShowWindow($hwnd, 3) | Out-Null
     [Win32Helper]::SetForegroundWindow($hwnd) | Out-Null
-    Start-Sleep -Seconds 4
+    Start-Sleep -Seconds 5
+    # Verify WebUI port 8080 is live right after qBittorrent boot
+    $webuiReady = $false
+    for ($w = 0; $w -lt 10; $w++) {
+        try {
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8080/api/v2/app/version" -TimeoutSec 2 -UseBasicParsing
+            if ($resp.StatusCode -eq 200) {
+                Write-Host "[WEBUI] LIVE qBittorrent WebUI ready on http://127.0.0.1:8080 -> $($resp.Content)"
+                $webuiReady = $true
+                break
+            }
+        } catch {
+            Start-Sleep -Seconds 1
+        }
+    }
+    if (-not $webuiReady) {
+        Write-Host "[WEBUI-WARN] Port 8080 did not respond on initial probe; dumping netstat & qbittorrent.log..."
+        netstat -ano | Select-String "8080" | ForEach-Object { Write-Host "  $_" }
+        $qbtLog = Join-Path $qbtProfileDir "qBittorrent\data\logs\qbittorrent.log"
+        if (Test-Path $qbtLog) { Get-Content $qbtLog -Tail 25 | ForEach-Object { Write-Host "  [QBT-LOG] $_" } }
+    }
     Capture-Screen (Join-Path $OutDir "01_qbt_main_window.png")
 
     [Win32Helper]::SetForegroundWindow($hwnd) | Out-Null
