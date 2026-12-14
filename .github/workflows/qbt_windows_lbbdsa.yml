@@ -168,6 +168,8 @@ jobs:
           }
           $szKB = [math]::Round((Get-Item $outExe).Length / 1KB, 1)
           Write-Host "[GUI-BUILD] Compiled NyaasiControlCenter.exe with embedded icon ($szKB KB) -> $outExe"
+          New-Item -ItemType Directory -Force -Path "apps\qbittorrent-nyaasi-anilist\build" | Out-Null
+          Copy-Item -Path $outExe -Destination "apps\qbittorrent-nyaasi-anilist\build\NyaasiControlCenter.exe" -Force
           "GUI_HOST_EXE=$outExe" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Save Fail-Safe Build Checkpoint (Always)

@@ -1058,6 +1058,7 @@ def main():
 
     # Mock qBittorrent WebUI API server (tests login, v5 /stop + v4 /pause fallback, add, optional supersede OFF vs ON, stop_all_seeding)
     import http.server as _hs
+    import threading as _th
     mock_state = {"added": [], "stopped": [], "paused": [], "tagged": [], "moved": [], "deleted": [], "use_v4_pause": False}
     mock_torrents = [
         {"hash": "1"*40, "name": "Seed_Uploading.mkv", "state": "uploading"},
@@ -1100,7 +1101,7 @@ def main():
 
     _qsrv = _hs.HTTPServer(("127.0.0.1", 0), _MockQbtHandler)
     _qport = _qsrv.server_address[1]
-    _qt = threading.Thread(target=_qsrv.serve_forever, daemon=True)
+    _qt = _th.Thread(target=_qsrv.serve_forever, daemon=True)
     _qt.start()
     try:
         qcli = nyaasi.QBittorrentWebAPIClient(base_url=f"http://127.0.0.1:{_qport}", username="admin", password="secret")
