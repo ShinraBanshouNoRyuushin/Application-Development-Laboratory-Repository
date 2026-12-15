@@ -422,6 +422,7 @@ jobs:
           $pluginVerUnder = $pluginVer.Replace(".", "_")
           Write-Host "[PLUGIN] Detected nyaasi.py version: $pluginVer"
 
+          $pbkdf2 = python -c "import base64, hashlib; s=b'qbt_lbbdsa_salt!'; d=hashlib.pbkdf2_hmac('sha512', b'lbbdsa_local_only_ci', s, 100000, dklen=64); print(f'@ByteArray({base64.b64encode(s).decode()}:{base64.b64encode(d).decode()})')"
           @"
           [LegalNotice]
           Accepted=true
@@ -439,6 +440,7 @@ jobs:
           WebUI\HostHeaderValidation=false
           WebUI\HTTPS\Enabled=false
           WebUI\Username=admin
+          WebUI\Password_PBKDF2="$pbkdf2"
           Log\Enabled=true
 
           [GUI]
@@ -667,9 +669,15 @@ jobs:
                       out.append(f"{k}={v}")
               ini.write_text("\r\n".join(out) + "\r\n", encoding="utf-8")
               print(f"[INI-PATCH] Updated {ini}")
+              cur_sec = ""
               for l in out:
-                  if "WebUI" in l or "Log\\Enabled" in l or l.startswith("["):
-                      print("  ", l.split("=")[0] + "=<redacted>" if "Password" in l else l)
+                  ls = l.strip()
+                  if ls.startswith("[") and ls.endswith("]"):
+                      cur_sec = ls.lower()
+                      print("  ", ls)
+                      continue
+                  if cur_sec == "[webui]" or "WebUI" in ls or "Log\\Enabled" in ls:
+                      print("  ", ls.split("=")[0] + "=<redacted>" if ("Password" in ls or "PBKDF2" in ls) else ls)
           '@ | python -
           powershell -ExecutionPolicy Bypass -File apps\qbittorrent-nyaasi-anilist\scripts\run_qbt_gui_lbbdsa.ps1 -QbtExe "$env:QBT_ROOT\qbittorrent.exe" -OutDir $outDir -GuiExe "$env:QBT_ENGINES_DIR\NyaasiControlCenter.exe" -EnginesDir "$env:QBT_ENGINES_DIR"
           $logFile = Join-Path $env:QBT_ENGINES_DIR "nyaasi_plugin.log"
