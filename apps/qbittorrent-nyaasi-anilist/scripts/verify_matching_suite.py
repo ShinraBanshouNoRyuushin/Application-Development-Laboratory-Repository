@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.6.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.7.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.6.0" in html_body
+                "Nyaa.si AniList Control Center v4.7.0" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.6.0"
+                and doc_res.get("version") == "4.7.0"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.6.0" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.7.0" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),
@@ -1641,7 +1641,7 @@ def main():
     }
 
 
-    # --- v4.6.0 Tests: Total Centralized Byte-Level TRACE Logging, Uncrippled Nyaa.si Search & 1:1 qBT Status Parity ---
+    # --- v4.7.0 Tests: Total Centralized Byte-Level TRACE Logging, Uncrippled Nyaa.si Search & 1:1 qBT Status Parity ---
     import logging as _std_log
     _ext_lg = _std_log.getLogger("v460_external_module_probe")
     _ext_lg.info("[V460_EXT_MOD] routed through root bridge")
@@ -1666,11 +1666,13 @@ def main():
         "default_log_level": nyaasi._CONFIG_DEFAULTS.get("LOG_LEVEL"),
     }
 
+    _nyaa_src_txt = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "nyaasi.py"), encoding="utf-8").read()
     _v460_nyaa_ok = (
         'id="nyaa-al-only"' not in html_body
         and 'id="nyaa-batch-only"' not in html_body
-        and "Engine Operators (type in query)" in html_body
-        and "engine_backed" in open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "nyaasi.py"), encoding="utf-8").read()
+        and "Engine Operators (type in query)" not in html_body
+        and 'id="nyaa-exec-info"' in html_body
+        and "engine_backed" in _nyaa_src_txt
     )
     v40_tests["V460_T02_uncrippled_nyaa_search_engine_backed"] = {"passed": bool(_v460_nyaa_ok)}
 
@@ -1689,15 +1691,104 @@ def main():
         'value="checking" data-lbl="Checking"',
         'value="moving" data-lbl="Moving"',
         'value="errored" data-lbl="Errored"',
-        'function dmMatchesStatus(',
         'function dmUpdateStatusDropdownCounts(',
         'QBT_STATE_LABELS',
         'function clientLog(',
     ]
     _dm_missing = [t for t in _dm_status_tokens if t not in html_body]
     v40_tests["V460_T03_download_manager_1to1_qbt_status_parity"] = {
-        "passed": len(_dm_missing) == 0,
+        "passed": len(_dm_missing) == 0 and callable(getattr(nyaasi, "_dm_matches_status", None)),
         "missing_tokens": _dm_missing,
+    }
+
+    # --- v4.7.0 Tests: retrieve_url Standalone Fix, 15k-Torrent Server-Side Delta/Paging Perf, Sentinel-Safe Calendar Sort & Removable Chip ---
+    _v470_ret_ok = callable(getattr(nyaasi, "retrieve_url", None))
+    _v470_mock_html = '<tbody><tr class="default"><td></td><td><a href="/view/999001" title="[SubsPlease] Test Anime - 01 (1080p) [ABCDEF12].mkv">[SubsPlease] Test Anime - 01 (1080p) [ABCDEF12].mkv</a></td><td><a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"></a></td><td>1.4 GiB</td><td data-timestamp="1765700000">2025-12-14</td><td>120</td><td>10</td><td>500</td></tr></tbody>'
+    _v470_sres = nyaasi.search_nyaa_detailed(query="erai-raws | subsplease 1080p", html_override=_v470_mock_html)
+    v40_tests["V470_T01_standalone_retrieve_url_and_nyaa_search"] = {
+        "passed": bool(
+            _v470_ret_ok
+            and _v470_sres.get("ok")
+            and len(_v470_sres.get("results") or []) == 1
+            and "Engine Operators (type in query)" not in html_body
+        ),
+        "retrieve_url_callable": _v470_ret_ok,
+        "result_count": len(_v470_sres.get("results") or []),
+    }
+
+    import time as _t470
+    _synth_15k = [
+        {
+            "hash": f"h{i:05d}",
+            "name": f"[Erai-raws] Show {i % 500} - {i % 24:02d} [1080p].mkv",
+            "state": "uploading" if i % 100 == 0 else ("stoppedUP" if i % 10 == 0 else "error"),
+            "category": "My Anime" if i % 5 != 0 else "",
+            "size": 1000000 + i * 1024,
+            "progress": 1.0 if i % 10 == 0 else 0.0,
+            "amount_left": 0 if i % 10 == 0 else 500000,
+            "dlspeed": 0,
+            "upspeed": 1024 if i % 100 == 0 else 0,
+            "added_on": 1700000000 + i * 60,
+            "completion_on": (1700000500 + i * 60) if i % 10 == 0 else -1,
+        }
+        for i in range(15000)
+    ]
+    _t0_15k = _t470.perf_counter()
+    _q15 = nyaasi.query_download_manager_torrents(
+        _synth_15k, target_cat="My Anime", status_filter="all",
+        sort_spec="added_on:desc,name:asc", page=2, page_size=100,
+    )
+    _ms_15k = round((_t470.perf_counter() - _t0_15k) * 1000.0, 2)
+    v40_tests["V470_T02_server_side_15k_torrent_query_perf_and_pagination"] = {
+        "passed": bool(
+            _q15["total"] == 15000
+            and _q15["filtered_total"] == 15000
+            and _q15["page"] == 2
+            and _q15["total_pages"] == 150
+            and len(_q15["torrents"]) == 100
+            and _q15["status_counts"]["seeding"] == 150
+            and _ms_15k < 1500.0
+        ),
+        "elapsed_ms": _ms_15k,
+        "total_pages": _q15["total_pages"],
+        "page2_rows": len(_q15["torrents"]),
+    }
+
+    _cal_rows = [
+        {"hash": "a", "name": "UncompletedNeg1", "completion_on": -1, "added_on": 1700000100},
+        {"hash": "b", "name": "CompletedOld", "completion_on": 1700001000, "added_on": 1700000200},
+        {"hash": "c", "name": "SentinelMax", "completion_on": 4294967295, "added_on": 1700000300},
+        {"hash": "d", "name": "CompletedNew", "completion_on": 1700009000, "added_on": 1700000400},
+        {"hash": "e", "name": "UncompletedZero", "completion_on": 0, "added_on": 1700000500},
+    ]
+    _asc = nyaasi.query_download_manager_torrents(_cal_rows, sort_spec="completion_on:asc")["torrents"]
+    _desc = nyaasi.query_download_manager_torrents(_cal_rows, sort_spec="completion_on:desc")["torrents"]
+    _swapped = nyaasi.query_download_manager_torrents(_cal_rows, date_field="completion_on", date_from=1700009500, date_to=1700000500)["torrents"]
+    v40_tests["V470_T03_sentinel_safe_calendar_sorting_and_date_bounds"] = {
+        "passed": bool(
+            [_r["name"] for _r in _asc[:2]] == ["CompletedOld", "CompletedNew"]
+            and [_r["name"] for _r in _desc[:2]] == ["CompletedNew", "CompletedOld"]
+            and len(_swapped) == 2
+        ),
+        "asc_top2": [_r["name"] for _r in _asc[:2]],
+        "desc_top2": [_r["name"] for _r in _desc[:2]],
+        "swapped_range_count": len(_swapped),
+    }
+
+    _v470_html_tokens = [
+        'id="dm-page-buttons"',
+        'id="dm-page-jump"',
+        'function dmJumpToPage()',
+        'id="dm-cal-active-chip"',
+        'function dmClearDateFilter()',
+        'value="last_activity"',
+        'value="seen_complete"',
+        'params.set("paged", "1")',
+    ]
+    _v470_html_missing = [t for t in _v470_html_tokens if t not in html_body]
+    v40_tests["V470_T04_html_page_selector_jump_and_removable_cal_chip"] = {
+        "passed": len(_v470_html_missing) == 0,
+        "missing_tokens": _v470_html_missing,
     }
 
     all_v40_ok = all(v["passed"] for v in v40_tests.values())
