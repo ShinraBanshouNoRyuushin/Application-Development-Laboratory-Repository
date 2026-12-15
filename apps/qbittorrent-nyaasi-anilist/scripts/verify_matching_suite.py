@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.4.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.5.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.4.0" in html_body
+                "Nyaa.si AniList Control Center v4.5.0" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.4.0"
+                and doc_res.get("version") == "4.5.0"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.4.0" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.5.0" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),
@@ -1507,6 +1507,137 @@ def main():
     v40_tests["V440_T03_gui_loghub_filter_export_popovers"] = {
         "passed": len(_lh_missing) == 0,
         "missing_tokens": _lh_missing,
+    }
+
+
+    # --- v4.5.0 Tests: Live GUI, 'All torrents', Strict Seeding Filter, Calendar Filter, Nyaa.si Search, Function-Based Service Manager & 100% WinSW XML ---
+    v40_tests["V450_T01_compute_trigger_seconds"] = {
+        "passed": bool(
+            nyaasi.compute_trigger_seconds(30, "seconds", 5) == 30
+            and nyaasi.compute_trigger_seconds(15, "minutes", 10) == 900
+            and nyaasi.compute_trigger_seconds(2, "hours", 10) == 7200
+            and nyaasi.compute_trigger_seconds(1, "seconds", 5) == 5
+        ),
+    }
+
+    _orig_vals = (
+        nyaasi.WINSW_ID, nyaasi.WINSW_NAME, nyaasi.WINSW_STARTMODE, nyaasi.WINSW_DELAYED_AUTO_START,
+        nyaasi.WINSW_DEPEND, nyaasi.WINSW_PRIORITY, nyaasi.WINSW_STOPTIMEOUT, nyaasi.WINSW_STOP_PARENT_PROCESS_FIRST,
+        nyaasi.WINSW_WAITHINT, nyaasi.WINSW_SLEEPTIME, nyaasi.WINSW_HIDEWINDOW, nyaasi.WINSW_INTERACTIVE,
+        nyaasi.WINSW_BEEP_ON_SHUTDOWN, nyaasi.WINSW_RESETFAILURE, nyaasi.WINSW_LOG_MODE, nyaasi.WINSW_LOG_PATTERN,
+        nyaasi.WINSW_LOG_AUTO_ROLL_AT_TIME, nyaasi.WINSW_LOG_ZIP_OLDER_THAN_DAYS, nyaasi.WINSW_LOG_OUT_DISABLED,
+        nyaasi.WINSW_LOG_ERR_DISABLED, nyaasi.WINSW_SERVICEACCOUNT_DOMAIN, nyaasi.WINSW_SERVICEACCOUNT_USERNAME,
+        nyaasi.WINSW_SECURITY_DESCRIPTOR, nyaasi.WINSW_ENV_VARS, nyaasi.WINSW_DOWNLOADS_JSON,
+        nyaasi.WINSW_SHARED_DIRS_JSON, nyaasi.WINSW_EXTENSIONS_XML,
+        nyaasi.SERVICE_FUNC_STOP_SEEDING, nyaasi.SERVICE_FUNC_AUTO_DOWNLOAD,
+        nyaasi.SERVICE_STOP_SEEDING_VALUE, nyaasi.SERVICE_STOP_SEEDING_UNIT,
+        nyaasi.SERVICE_AUTODL_VALUE, nyaasi.SERVICE_AUTODL_UNIT,
+    )
+    try:
+        nyaasi.WINSW_ID = "NyaasiTestSvc"
+        nyaasi.WINSW_NAME = "Nyaasi Test Service"
+        nyaasi.WINSW_STARTMODE = "Automatic"
+        nyaasi.WINSW_DELAYED_AUTO_START = True
+        nyaasi.WINSW_DEPEND = "Tcpip,Dnscache"
+        nyaasi.WINSW_PRIORITY = "AboveNormal"
+        nyaasi.WINSW_STOPTIMEOUT = "20 sec"
+        nyaasi.WINSW_STOP_PARENT_PROCESS_FIRST = True
+        nyaasi.WINSW_WAITHINT = "15 sec"
+        nyaasi.WINSW_SLEEPTIME = "2 sec"
+        nyaasi.WINSW_HIDEWINDOW = True
+        nyaasi.WINSW_INTERACTIVE = False
+        nyaasi.WINSW_BEEP_ON_SHUTDOWN = True
+        nyaasi.WINSW_RESETFAILURE = "2 hours"
+        nyaasi.WINSW_LOG_MODE = "roll-by-size-time"
+        nyaasi.WINSW_LOG_PATTERN = "yyyyMMdd"
+        nyaasi.WINSW_LOG_AUTO_ROLL_AT_TIME = "00:00:00"
+        nyaasi.WINSW_LOG_ZIP_OLDER_THAN_DAYS = 7
+        nyaasi.WINSW_LOG_OUT_DISABLED = False
+        nyaasi.WINSW_LOG_ERR_DISABLED = False
+        nyaasi.WINSW_SERVICEACCOUNT_DOMAIN = "WORKGROUP"
+        nyaasi.WINSW_SERVICEACCOUNT_USERNAME = "svc_user"
+        nyaasi.WINSW_SECURITY_DESCRIPTOR = "D:(A;;GA;;;SY)"
+        nyaasi.WINSW_ENV_VARS = "FOO=BAR\nBAZ=123"
+        nyaasi.WINSW_DOWNLOADS_JSON = '[{"from":"https://example.com/a","to":"a.bin","failOnError":false}]'
+        nyaasi.WINSW_SHARED_DIRS_JSON = json.dumps([{"label": "Z:", "uncpath": r"\\srv\share"}])
+        nyaasi.WINSW_EXTENSIONS_XML = '<extension enabled="true" id="killOnStartup" className="winsw.Plugins.RunawayProcessKiller.RunawayProcessKillerExtension" />'
+        nyaasi.SERVICE_FUNC_STOP_SEEDING = True
+        nyaasi.SERVICE_FUNC_AUTO_DOWNLOAD = False
+        nyaasi.SERVICE_STOP_SEEDING_VALUE = 45
+        nyaasi.SERVICE_STOP_SEEDING_UNIT = "seconds"
+        nyaasi.SERVICE_AUTODL_VALUE = 2
+        nyaasi.SERVICE_AUTODL_UNIT = "hours"
+        _xml_out = nyaasi.WinSWServiceManager(base_dir=tempfile.gettempdir()).render_xml()
+        _req_xml_tags = [
+            "<id>NyaasiTestSvc</id>",
+            "<delayedAutoStart>true</delayedAutoStart>",
+            "<depend>Tcpip</depend>",
+            "<depend>Dnscache</depend>",
+            "<priority>AboveNormal</priority>",
+            "<stoptimeout>20 sec</stoptimeout>",
+            "<stopparentprocessfirst>true</stopparentprocessfirst>",
+            "<waithint>15 sec</waithint>",
+            "<sleeptime>2 sec</sleeptime>",
+            "<hidewindow>true</hidewindow>",
+            "<beeponshutdown>true</beeponshutdown>",
+            "<resetfailure>2 hours</resetfailure>",
+            'mode="roll-by-size-time"',
+            "<autoRollAtTime>00:00:00</autoRollAtTime>",
+            "<zipOlderThanNumDays>7</zipOlderThanNumDays>",
+            "<serviceaccount>",
+            "<securityDescriptor>D:(A;;GA;;;SY)</securityDescriptor>",
+            'name="NYAASI_SERVICE_FUNCTIONS" value="stop_seeding"',
+            'name="NYAASI_STOP_SEEDING_TRIGGER" value="45 seconds"',
+            'name="NYAASI_AUTODL_TRIGGER" value="2 hours"',
+            'name="FOO" value="BAR"',
+            "<download ",
+            "<sharedDirectoryMapping>",
+            "<extensions>",
+        ]
+        _xml_missing = [t for t in _req_xml_tags if t not in _xml_out]
+        v40_tests["V450_T02_winsw_100pct_xml_and_function_deployment"] = {
+            "passed": len(_xml_missing) == 0,
+            "missing_tags": _xml_missing,
+        }
+    finally:
+        (
+            nyaasi.WINSW_ID, nyaasi.WINSW_NAME, nyaasi.WINSW_STARTMODE, nyaasi.WINSW_DELAYED_AUTO_START,
+            nyaasi.WINSW_DEPEND, nyaasi.WINSW_PRIORITY, nyaasi.WINSW_STOPTIMEOUT, nyaasi.WINSW_STOP_PARENT_PROCESS_FIRST,
+            nyaasi.WINSW_WAITHINT, nyaasi.WINSW_SLEEPTIME, nyaasi.WINSW_HIDEWINDOW, nyaasi.WINSW_INTERACTIVE,
+            nyaasi.WINSW_BEEP_ON_SHUTDOWN, nyaasi.WINSW_RESETFAILURE, nyaasi.WINSW_LOG_MODE, nyaasi.WINSW_LOG_PATTERN,
+            nyaasi.WINSW_LOG_AUTO_ROLL_AT_TIME, nyaasi.WINSW_LOG_ZIP_OLDER_THAN_DAYS, nyaasi.WINSW_LOG_OUT_DISABLED,
+            nyaasi.WINSW_LOG_ERR_DISABLED, nyaasi.WINSW_SERVICEACCOUNT_DOMAIN, nyaasi.WINSW_SERVICEACCOUNT_USERNAME,
+            nyaasi.WINSW_SECURITY_DESCRIPTOR, nyaasi.WINSW_ENV_VARS, nyaasi.WINSW_DOWNLOADS_JSON,
+            nyaasi.WINSW_SHARED_DIRS_JSON, nyaasi.WINSW_EXTENSIONS_XML,
+            nyaasi.SERVICE_FUNC_STOP_SEEDING, nyaasi.SERVICE_FUNC_AUTO_DOWNLOAD,
+            nyaasi.SERVICE_STOP_SEEDING_VALUE, nyaasi.SERVICE_STOP_SEEDING_UNIT,
+            nyaasi.SERVICE_AUTODL_VALUE, nyaasi.SERVICE_AUTODL_UNIT,
+        ) = _orig_vals
+
+    _v450_html_tokens = [
+        '<option value="all">All torrents</option>',
+        'ACTIVE_SEEDING_STATES',
+        'dm-date-from',
+        'dm-date-to',
+        'dm-date-field',
+        'data-tab="nyaasearch"',
+        'Nyaa.si search',
+        'id="tab-nyaasearch"',
+        'nyaa-inspector-body',
+        'Service Manager',
+        'chk-func-stop-seeding',
+        'chk-func-auto-download',
+        'sel-stop-seed-unit',
+        'sel-autodl-unit',
+        'fields-winsw',
+        'winsw-xml-preview',
+        'btn-live-toggle',
+        'LIVE_AUTO_REFRESH',
+    ]
+    _v450_missing = [tok for tok in _v450_html_tokens if tok not in html_body]
+    v40_tests["V450_T03_gui_v450_all_7_features_verified"] = {
+        "passed": len(_v450_missing) == 0 and "Status: All Torrents" not in html_body and "Auto-DL &amp; WinSW" not in html_body,
+        "missing_tokens": _v450_missing,
     }
 
     all_v40_ok = all(v["passed"] for v in v40_tests.values())

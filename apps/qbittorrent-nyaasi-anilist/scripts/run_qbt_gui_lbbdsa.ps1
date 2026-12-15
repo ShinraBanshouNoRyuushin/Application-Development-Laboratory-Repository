@@ -157,28 +157,28 @@ try {
         Start-Sleep -Seconds 9
         Capture-Screen (Join-Path $OutDir "07_gui_overview.png")
 
-        # Click Auto-DL & WinSW tab in left sidebar (~x=110, y=155)
+        # Click Service Manager tab in left sidebar (~x=110, y=155)
         [Win32Helper]::LeftClick(110, 155)
         Start-Sleep -Seconds 2
-        Capture-Screen (Join-Path $OutDir "08_gui_autodl_winsw.png")
+        Capture-Screen (Join-Path $OutDir "08_gui_service_manager.png")
 
         # Click Download Manager tab (~x=110, y=195)
         [Win32Helper]::LeftClick(110, 195)
         Start-Sleep -Seconds 2
         Capture-Screen (Join-Path $OutDir "09_gui_download_manager.png")
 
-        # Click Search & Display tab (~x=110, y=233)
+        # Click Nyaa.si search tab (~x=110, y=233)
         [Win32Helper]::LeftClick(110, 233)
         Start-Sleep -Seconds 2
-        Capture-Screen (Join-Path $OutDir "10_gui_search_settings.png")
+        Capture-Screen (Join-Path $OutDir "10_gui_nyaa_search.png")
 
-        # Click Title Tester & Doctor tab (~x=110, y=418)
-        [Win32Helper]::LeftClick(110, 418)
+        # Click Title Tester & Doctor tab (~x=110, y=456)
+        [Win32Helper]::LeftClick(110, 456)
         Start-Sleep -Seconds 2
         Capture-Screen (Join-Path $OutDir "11_gui_tester_doctor.png")
 
-        # Click Centralized Logs tab (~x=110, y=456)
-        [Win32Helper]::LeftClick(110, 456)
+        # Click Centralized Logs tab (~x=110, y=494)
+        [Win32Helper]::LeftClick(110, 494)
         Start-Sleep -Seconds 2
         Capture-Screen (Join-Path $OutDir "12_gui_centralized_logs.png")
 
@@ -212,7 +212,7 @@ try {
         Capture-Screen (Join-Path $OutDir "13_sbs_qbt_vs_download_manager.png")
 
         # Click Centralized Logs tab on right-half NyaasiControlCenter (x = halfW + 110, y = 456)
-        [Win32Helper]::LeftClick($halfW + 110, 456)
+        [Win32Helper]::LeftClick($halfW + 110, 494)
         Start-Sleep -Seconds 3
         Capture-Screen (Join-Path $OutDir "14_sbs_qbt_vs_logs.png")
 

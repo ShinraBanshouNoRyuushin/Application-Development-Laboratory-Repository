@@ -30,7 +30,7 @@ def main():
     nyaasi.AUTODL_QBT_CATEGORY = args.category
 
     report = {
-        "plugin_version": "4.4.0",
+        "plugin_version": "4.5.0",
         "qbt_url": args.qbt_url,
         "target_category": args.category,
         "features": {},
@@ -151,7 +151,7 @@ def main():
     tst = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     winsw = nyaasi.WinSWServiceManager().get_status()
     report["features"]["doctor_and_title_tester"] = {
-        "passed": bool(doc.get("version") == "4.4.0" and tst.get("detected_episode") == 10),
+        "passed": bool(doc.get("version") == "4.5.0" and tst.get("detected_episode") == 10),
         "doctor_overall": doc.get("overall"),
         "doctor_checks": len(doc.get("checks") or []),
         "title_test_episode": tst.get("detected_episode"),
