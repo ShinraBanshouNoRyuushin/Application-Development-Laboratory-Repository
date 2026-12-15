@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.5.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.6.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.5.0" in html_body
+                "Nyaa.si AniList Control Center v4.6.0" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.5.0"
+                and doc_res.get("version") == "4.6.0"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.5.0" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.6.0" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),
@@ -1615,7 +1615,7 @@ def main():
         ) = _orig_vals
 
     _v450_html_tokens = [
-        '<option value="all">All torrents</option>',
+        'data-lbl="All torrents">All torrents</option>',
         'ACTIVE_SEEDING_STATES',
         'dm-date-from',
         'dm-date-to',
@@ -1638,6 +1638,66 @@ def main():
     v40_tests["V450_T03_gui_v450_all_7_features_verified"] = {
         "passed": len(_v450_missing) == 0 and "Status: All Torrents" not in html_body and "Auto-DL &amp; WinSW" not in html_body,
         "missing_tokens": _v450_missing,
+    }
+
+
+    # --- v4.6.0 Tests: Total Centralized Byte-Level TRACE Logging, Uncrippled Nyaa.si Search & 1:1 qBT Status Parity ---
+    import logging as _std_log
+    _ext_lg = _std_log.getLogger("v460_external_module_probe")
+    _ext_lg.info("[V460_EXT_MOD] routed through root bridge")
+    _tmp_json = os.path.join(tempfile.gettempdir(), "v460_io_probe.json")
+    with open(_tmp_json, "w", encoding="utf-8") as _fj:
+        _fj.write('{"probe": 460}')
+    _ = nyaasi._read_json_file(_tmp_json)
+    try:
+        os.remove(_tmp_json)
+    except OSError:
+        pass
+    _hub_ref = nyaasi._LOG_HUB
+    _q_all = _hub_ref.query_entries(levels=["TRACE", "INFO", "WARNING", "ERROR"], tail=2000) if _hub_ref else {"entries": []}
+    _msgs = [e.get("msg", "") for e in _q_all.get("entries", [])]
+    v40_tests["V460_T01_total_centralized_trace_io_logging"] = {
+        "passed": bool(
+            nyaasi._CONFIG_DEFAULTS.get("LOG_LEVEL") == "TRACE"
+            and any("[V460_EXT_MOD] routed through root bridge" in m for m in _msgs)
+            and any("READ_JSON" in m and "bytes=" in m for m in _msgs)
+            and any("SYS_OPEN" in m for m in _msgs)
+        ),
+        "default_log_level": nyaasi._CONFIG_DEFAULTS.get("LOG_LEVEL"),
+    }
+
+    _v460_nyaa_ok = (
+        'id="nyaa-al-only"' not in html_body
+        and 'id="nyaa-batch-only"' not in html_body
+        and "Engine Operators (type in query)" in html_body
+        and "engine_backed" in open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "nyaasi.py"), encoding="utf-8").read()
+    )
+    v40_tests["V460_T02_uncrippled_nyaa_search_engine_backed"] = {"passed": bool(_v460_nyaa_ok)}
+
+    _dm_status_tokens = [
+        'value="all" data-lbl="All torrents"',
+        'value="downloading" data-lbl="Downloading"',
+        'value="seeding" data-lbl="Seeding"',
+        'value="completed" data-lbl="Completed"',
+        'value="running" data-lbl="Running"',
+        'value="stopped" data-lbl="Stopped"',
+        'value="active" data-lbl="Active"',
+        'value="inactive" data-lbl="Inactive"',
+        'value="stalled" data-lbl="Stalled"',
+        'value="stalled_uploading" data-lbl="Stalled Uploading"',
+        'value="stalled_downloading" data-lbl="Stalled Downloading"',
+        'value="checking" data-lbl="Checking"',
+        'value="moving" data-lbl="Moving"',
+        'value="errored" data-lbl="Errored"',
+        'function dmMatchesStatus(',
+        'function dmUpdateStatusDropdownCounts(',
+        'QBT_STATE_LABELS',
+        'function clientLog(',
+    ]
+    _dm_missing = [t for t in _dm_status_tokens if t not in html_body]
+    v40_tests["V460_T03_download_manager_1to1_qbt_status_parity"] = {
+        "passed": len(_dm_missing) == 0,
+        "missing_tokens": _dm_missing,
     }
 
     all_v40_ok = all(v["passed"] for v in v40_tests.values())
