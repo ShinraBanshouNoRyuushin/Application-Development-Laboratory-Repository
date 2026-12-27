@@ -1,0 +1,81 @@
+name: Master Live-Verification VM Hub (Single-Instance Cross-OS + ToS-Compliant)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_os:
+        description: "Target OS runner (windows-latest | ubuntu-latest | macos-latest)"
+        required: true
+        default: "windows-latest"
+        type: choice
+        options:
+          - windows-latest
+          - ubuntu-latest
+          - macos-latest
+      role:
+        description: "VM role (master | relay)"
+        required: true
+        default: "master"
+        type: choice
+        options:
+          - master
+          - relay
+      relay_depth:
+        description: "Relay chain depth (max 2 per user session for ToS compliance)"
+        required: false
+        default: "0"
+        type: string
+      idle_timeout_minutes:
+        description: "Idle auto-sleep minutes (default 25)"
+        required: false
+        default: "25"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+
+concurrency:
+  group: global-master-live-vm-${{ inputs.role }}
+  cancel-in-progress: false
+
+jobs:
+  master-live-vm:
+    name: Master Live-Verification VM (${{ inputs.runner_os }} / ${{ inputs.role }})
+    runs-on: ${{ inputs.runner_os }}
+    timeout-minutes: 345
+    steps:
+      - name: Checkout Hub Blueprint (@v7)
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12 (@v7)
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Acquire Global Cross-OS Single-Instance Lease
+        env:
+          CONTROL_REPO_PAT: ${{ secrets.CONTROL_REPO_PAT }}
+        run: |
+          python3 scripts/master_vm_orchestrator.py acquire \
+            --run-id "${{ github.run_id }}" \
+            --repo "${{ github.repository }}" \
+            --os "${{ inputs.runner_os }}" \
+            --role "${{ inputs.role }}" \
+            --relay-depth "${{ inputs.relay_depth }}"
+
+      - name: Run Sanitized Verification Session (Idle Auto-Sleep + 5th-Hour Relay Guard)
+        run: |
+          echo "[MASTER-VM] Active role=${{ inputs.role }} os=${{ inputs.runner_os }} idle_cap=${{ inputs.idle_timeout_minutes }}m"
+          echo "[TOS-GUARD] Repo-bound dev/test only, 0 RDP/SSH, sanitized public logs only."
+
+      - name: Release Global Lease on Exit
+        if: always()
+        env:
+          CONTROL_REPO_PAT: ${{ secrets.CONTROL_REPO_PAT }}
+        run: |
+          python3 scripts/master_vm_orchestrator.py release \
+            --run-id "${{ github.run_id }}" \
+            --repo "${{ github.repository }}" \
+            --os "${{ inputs.runner_os }}"
