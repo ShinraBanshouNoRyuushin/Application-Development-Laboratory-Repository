@@ -79,10 +79,11 @@ jobs:
           python-version: "3.12"
 
       - name: Acquire Global Cross-OS Single-Instance Lease
+        shell: bash
         env:
           CONTROL_REPO_PAT: ${{ secrets.CONTROL_REPO_PAT }}
         run: |
-          python3 scripts/master_vm_orchestrator.py acquire \
+          python scripts/master_vm_orchestrator.py acquire \
             --run-id "${{ github.run_id }}" \
             --repo "${{ inputs.target_repo }}" \
             --os "${{ inputs.runner_os }}" \
@@ -242,26 +243,29 @@ jobs:
 
       - name: Execute Generic Sanitized Live-Verification Step (Non-Somethinggram Targets)
         if: ${{ inputs.target_repo != 'ShinraBanshouNoRyuushin/Somethinggram' || inputs.runner_os != 'windows-latest' }}
+        shell: bash
         run: |
           echo "[MASTER-VM] target=${{ inputs.target_repo }}@${{ inputs.target_branch }} role=${{ inputs.role }} os=${{ inputs.runner_os }} idle_cap=${{ inputs.idle_timeout_minutes }}m"
           echo "[TOS-GUARD] Single-instance enforced, 0 RDP/SSH, idle auto-sleep active, sanitized public logs only."
 
       - name: Post Master VM Activity Ledger to Target Repo Issues & Release (Only When Report Generated)
         if: ${{ (inputs.issue_numbers != '' || inputs.release_tag != '') && hashFiles('master_vm_report.json') != '' }}
+        shell: bash
         env:
           CONTROL_REPO_PAT: ${{ secrets.CONTROL_REPO_PAT }}
         run: |
-          python3 scripts/master_vm_reporter.py \
+          python scripts/master_vm_reporter.py \
             --report-json master_vm_report.json \
             --issues "${{ inputs.issue_numbers }}" \
             --release-tag "${{ inputs.release_tag }}"
 
       - name: Release Global Lease on Exit
         if: always()
+        shell: bash
         env:
           CONTROL_REPO_PAT: ${{ secrets.CONTROL_REPO_PAT }}
         run: |
-          python3 scripts/master_vm_orchestrator.py release \
+          python scripts/master_vm_orchestrator.py release \
             --run-id "${{ github.run_id }}" \
             --repo "${{ inputs.target_repo }}" \
             --os "${{ inputs.runner_os }}"
