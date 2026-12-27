@@ -168,6 +168,10 @@ jobs:
               Write-Host "[OK] Found LLVM lld-link"
             }
           }
+          Write-Output "SCCACHE_CACHE_SIZE=6G" >> $env:GITHUB_ENV
+          Write-Output "SCCACHE_IDLE_TIMEOUT=0" >> $env:GITHUB_ENV
+          pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/msvc_env.ps1 -Arch x64 -Sdk "$($u.windows_sdk)" -Toolset "$($u.msvc_toolset)"
+          Write-Host "[OK] MSVC x64 + SDK $($u.windows_sdk) + Toolset $($u.msvc_toolset) exported to GITHUB_ENV/GITHUB_PATH for Step 9"
 
       - name: "[Somethinggram Win64] Hydrate Prebuilt Libs, Upstream tdesktop Submodules & Fast Build (lld-link /GL-)"
         if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
@@ -218,11 +222,8 @@ jobs:
             }
           }
 
-          # Activate pinned MSVC x64 + Windows SDK environment (matches master-cache-vault ABI)
-          pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.sg_meta.outputs.windows_sdk }}" -Toolset "${{ steps.sg_meta.outputs.msvc_toolset }}"
-
           $useLld = [bool](Get-Command lld-link.exe -ErrorAction SilentlyContinue)
-          $linkerFlags = if ($useLld) { '-D CMAKE_LINKER=lld-link.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' } else { '-D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' }
+          $linkerFlags = if ($useLld) { '-D CMAKE_C_COMPILER=cl.exe -D CMAKE_CXX_COMPILER=cl.exe -D CMAKE_LINKER=lld-link.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' } else { '-D CMAKE_C_COMPILER=cl.exe -D CMAKE_CXX_COMPILER=cl.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' }
           Write-Host "[MASTER-VM] Fast iteration flags: $linkerFlags"
 
           $batPath = Join-Path $env:RUNNER_TEMP 'hub_live_configure_build.bat'
