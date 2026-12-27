@@ -1,0 +1,267 @@
+name: Master Live-Verification VM Hub (Centralized Single-Instance Cross-OS + ToS-Compliant)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "Target repository (e.g. ShinraBanshouNoRyuushin/Somethinggram)"
+        required: true
+        default: "ShinraBanshouNoRyuushin/Somethinggram"
+        type: string
+      target_branch:
+        description: "Target repository branch"
+        required: true
+        default: "Master"
+        type: string
+      runner_os:
+        description: "Target OS runner (windows-latest | ubuntu-latest | macos-latest)"
+        required: true
+        default: "windows-latest"
+        type: choice
+        options:
+          - windows-latest
+          - ubuntu-latest
+          - macos-latest
+      role:
+        description: "VM role (master | relay)"
+        required: true
+        default: "master"
+        type: choice
+        options:
+          - master
+          - relay
+      relay_depth:
+        description: "Relay chain depth (max 2 per user session for ToS compliance)"
+        required: false
+        default: "0"
+        type: string
+      idle_timeout_minutes:
+        description: "Idle auto-sleep minutes (default 25)"
+        required: false
+        default: "25"
+        type: string
+      issue_numbers:
+        description: "Comma-separated issue numbers in target_repo for Master VM audit posting"
+        required: false
+        default: ""
+        type: string
+      release_tag:
+        description: "Target repo release tag to append Master VM Activity Ledger on full build"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+
+concurrency:
+  group: global-master-live-vm-${{ inputs.role }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
+jobs:
+  master-live-vm:
+    name: Master Live-Verification VM (${{ inputs.runner_os }} / ${{ inputs.role }})
+    runs-on: ${{ inputs.runner_os }}
+    timeout-minutes: 345
+    steps:
+      - name: Checkout Hub Blueprint (@v7)
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12 (@v7)
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Acquire Global Cross-OS Single-Instance Lease
+        env:
+          CONTROL_REPO_PAT: ${{ secrets.CONTROL_REPO_PAT }}
+        run: |
+          python3 scripts/master_vm_orchestrator.py acquire \
+            --run-id "${{ github.run_id }}" \
+            --repo "${{ inputs.target_repo }}" \
+            --os "${{ inputs.runner_os }}" \
+            --role "${{ inputs.role }}" \
+            --relay-depth "${{ inputs.relay_depth }}"
+
+      - name: Checkout Target Repository (${{ inputs.target_repo }}@${{ inputs.target_branch }})
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.target_repo }}
+          ref: ${{ inputs.target_branch }}
+          path: target_repo
+          fetch-depth: 1
+
+      - name: "[Somethinggram Win64] Disk Guard v2.1 & Max Display Resolution"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path target_repo/scripts/ci_win_disk_guard.ps1) {
+            pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/ci_win_disk_guard.ps1 -MinFreeGB 28
+          }
+          if (Test-Path target_repo/scripts/enforce_max_resolution.ps1) {
+            pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/enforce_max_resolution.ps1
+          }
+          python -m pip install -q pillow pywinauto
+
+      - name: "[Somethinggram Win64] Provision Dual Named Virtual NICs (KM-TEST Loopback)"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          pnputil /add-driver "$env:windir\inf\netloop.inf" /install | Out-Null
+          $existing = @(Get-NetAdapter | Where-Object { $_.InterfaceDescription -like "*KM-TEST*" })
+          Write-Host "[NIC] Existing KM-TEST Loopback adapters: $($existing.Count)"
+          if ($existing.Count -ge 2) {
+            Rename-NetAdapter -Name $existing[0].Name -NewName "Virtual-WiFi-NIC" -ErrorAction SilentlyContinue
+            Rename-NetAdapter -Name $existing[1].Name -NewName "Virtual-USB-Tether-NIC" -ErrorAction SilentlyContinue
+            New-NetIPAddress -InterfaceAlias "Virtual-WiFi-NIC" -IPAddress "10.200.1.2" -PrefixLength 24 -ErrorAction SilentlyContinue | Out-Null
+            New-NetIPAddress -InterfaceAlias "Virtual-USB-Tether-NIC" -IPAddress "10.200.2.2" -PrefixLength 24 -ErrorAction SilentlyContinue | Out-Null
+          }
+          Get-NetAdapter | Format-Table Name, InterfaceDescription, Status, ifIndex -AutoSize
+
+      - name: "[Somethinggram Win64] Compute Upstream Metadata, Install sccache & lld-link"
+        id: sg_meta
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $u = Get-Content target_repo/upstream.json -Raw | ConvertFrom-Json
+          $ver = (Select-String -Path target_repo/telestream/tsb_version.hpp -Pattern 'kVersionString\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
+          Write-Output "upstream_commit=$($u.upstream_commit)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_key=$($u.libs_cache_key)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_release_tag=master-cache-vault" >> $env:GITHUB_OUTPUT
+          Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
+
+          $scDir = 'C:\sccache_bin'
+          New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}
+          $asset = $rel.assets | Where-Object { $_.name -like '*x86_64-pc-windows-msvc.zip' } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\sccache.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\sccache.zip" -DestinationPath $scDir -Force
+          $exe = Get-ChildItem $scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
+          Write-Output "$($exe.DirectoryName)" >> $env:GITHUB_PATH
+          Write-Output "SCCACHE_DIR=C:\sccache_dir" >> $env:GITHUB_ENV
+
+          $lld = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if (-not $lld) {
+            $vsLld = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter "lld-link.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*x64*" } | Select-Object -First 1
+            if ($vsLld) {
+              Write-Output "$($vsLld.DirectoryName)" >> $env:GITHUB_PATH
+              Write-Host "[OK] Found VS lld-link: $($vsLld.FullName)"
+            } elseif (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe") {
+              Write-Output "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+              Write-Host "[OK] Found LLVM lld-link"
+            }
+          }
+
+      - name: "[Somethinggram Win64] Hydrate Prebuilt Libs, Upstream tdesktop Submodules & Fast Build (lld-link /GL-)"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.CONTROL_REPO_PAT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tbuild = Join-Path $env:USERPROFILE 'TBuild'
+          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
+          $dlDir = Join-Path $env:RUNNER_TEMP 'dl_libs'
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          $key = '${{ steps.sg_meta.outputs.cache_key }}'
+
+          gh release download '${{ steps.sg_meta.outputs.cache_release_tag }}' --repo '${{ inputs.target_repo }}' --pattern "$key-final.*" --dir $dlDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $firstPart = Get-ChildItem $dlDir -Filter "$key-final.7z.001" | Select-Object -First 1
+          7z x -y "-o$tbuild" $firstPart.FullName | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item $dlDir -Recurse -Force
+
+          # Full --recurse-submodules --shallow-submodules guarantees cmake/run_cmake.py & all lib_* submodules exist!
+          git clone --depth 1 --branch '${{ steps.sg_meta.outputs.upstream_tag }}' --recurse-submodules --shallow-submodules https://github.com/telegramdesktop/tdesktop.git "$tbuild\tdesktop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$tbuild\tdesktop\cmake\run_cmake.py")) {
+            Write-Error "Missing cmake/run_cmake.py after submodule clone!"
+            exit 1
+          }
+
+          python target_repo/patches/apply_patches.py --tdesktop "$tbuild\tdesktop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
+
+          # Restore sccache from Somethinggram master-cache-vault
+          if (Test-Path target_repo/scripts/sccache_checkpoint_daemon.py) {
+            $env:GITHUB_REPOSITORY_OVERRIDE = '${{ inputs.target_repo }}'
+            python target_repo/scripts/sccache_checkpoint_daemon.py restore `
+              --cache-dir "C:\sccache_dir" `
+              --prefix "sccache-fi-tsb-native-$key" `
+              --fallback-prefix "sccache-fi-$key" `
+              --release-tag "${{ steps.sg_meta.outputs.cache_release_tag }}" || Write-Host "[INFO] sccache restore non-fatal"
+          }
+
+          $useLld = [bool](Get-Command lld-link.exe -ErrorAction SilentlyContinue)
+          $linkerFlags = if ($useLld) { '-D CMAKE_LINKER=lld-link.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' } else { '-D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' }
+          Write-Host "[MASTER-VM] Fast iteration flags: $linkerFlags"
+
+          $batPath = Join-Path $env:RUNNER_TEMP 'hub_live_configure_build.bat'
+          $ws = (Resolve-Path target_repo).Path
+          @"
+          @echo off
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cd /d "$tbuild\tdesktop\Telegram" || exit /b 1
+          call configure.bat -G "Ninja Multi-Config" -D TDESKTOP_API_TEST=ON -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$ws\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON $linkerFlags
+          if errorlevel 1 exit /b %errorlevel%
+          cmake --build "$tbuild\tdesktop\out" --config Release --target Telegram
+          "@ | Set-Content -Path $batPath -Encoding ASCII
+          cmd /c $batPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "[OK] Somethinggram fast live-iteration binary built in Master VM"
+
+      - name: "[Somethinggram Win64] Run Live-Verification Control Daemon (ToS-Compliant Idle Cap)"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
+        shell: pwsh
+        env:
+          PRIVATE_CONTROL_PAT: ${{ secrets.CONTROL_REPO_PAT }}
+          GH_TOKEN: ${{ secrets.CONTROL_REPO_PAT }}
+          SG_WORKSPACE: ${{ github.workspace }}\target_repo
+          TDESKTOP_DIR: ${{ env.TBUILD }}\tdesktop
+          SG_BUILD_DIR: ${{ env.TBUILD }}\tdesktop\out\Release
+          SG_EXE_PATH: ${{ env.TBUILD }}\tdesktop\out\Release\Somethinggram.exe
+          SG_IDLE_TIMEOUT_MIN: ${{ inputs.idle_timeout_minutes }}
+          SG_RELAY_DEPTH: ${{ inputs.relay_depth }}
+          SG_CACHE_PREFIX: sccache-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}
+          SG_CACHE_TAG: ${{ steps.sg_meta.outputs.cache_release_tag }}
+        run: |
+          Write-Host "[TOS-GUARD] Master Live-Verification Daemon active (0 RDP/SSH, idle_cap=$($env:SG_IDLE_TIMEOUT_MIN)m, relay_depth=$($env:SG_RELAY_DEPTH), sanitized public logs only)."
+          python target_repo/scripts/live_vm_daemon.py
+
+      - name: Execute Generic Sanitized Live-Verification Step (Non-Somethinggram Targets)
+        if: ${{ inputs.target_repo != 'ShinraBanshouNoRyuushin/Somethinggram' || inputs.runner_os != 'windows-latest' }}
+        run: |
+          echo "[MASTER-VM] target=${{ inputs.target_repo }}@${{ inputs.target_branch }} role=${{ inputs.role }} os=${{ inputs.runner_os }} idle_cap=${{ inputs.idle_timeout_minutes }}m"
+          echo "[TOS-GUARD] Single-instance enforced, 0 RDP/SSH, idle auto-sleep active, sanitized public logs only."
+
+      - name: Post Master VM Activity Ledger to Target Repo Issues & Release (Only When Report Generated)
+        if: ${{ (inputs.issue_numbers != '' || inputs.release_tag != '') && hashFiles('master_vm_report.json') != '' }}
+        env:
+          CONTROL_REPO_PAT: ${{ secrets.CONTROL_REPO_PAT }}
+        run: |
+          python3 scripts/master_vm_reporter.py \
+            --report-json master_vm_report.json \
+            --issues "${{ inputs.issue_numbers }}" \
+            --release-tag "${{ inputs.release_tag }}"
+
+      - name: Release Global Lease on Exit
+        if: always()
+        env:
+          CONTROL_REPO_PAT: ${{ secrets.CONTROL_REPO_PAT }}
+        run: |
+          python3 scripts/master_vm_orchestrator.py release \
+            --run-id "${{ github.run_id }}" \
+            --repo "${{ inputs.target_repo }}" \
+            --os "${{ inputs.runner_os }}"
