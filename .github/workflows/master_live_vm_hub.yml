@@ -135,11 +135,17 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $u = Get-Content target_repo/upstream.json -Raw | ConvertFrom-Json
           $ver = (Select-String -Path target_repo/telestream/tsb_version.hpp -Pattern 'kVersionString\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $keyRaw = "$($u.upstream_tag)-$($u.upstream_commit.Substring(0,12))-$($u.windows_sdk)-$($u.msvc_toolset)-win64"
+          $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($keyRaw))).Replace('-','').ToLower().Substring(0,16)
+          $cacheKey = "tdesktop-$($u.upstream_tag)-win64-$sha"
           Write-Output "upstream_tag=$($u.upstream_tag)" >> $env:GITHUB_OUTPUT
           Write-Output "upstream_commit=$($u.upstream_commit)" >> $env:GITHUB_OUTPUT
-          Write-Output "cache_key=$($u.libs_cache_key)" >> $env:GITHUB_OUTPUT
-          Write-Output "cache_release_tag=master-cache-vault" >> $env:GITHUB_OUTPUT
+          Write-Output "windows_sdk=$($u.windows_sdk)" >> $env:GITHUB_OUTPUT
+          Write-Output "msvc_toolset=$($u.msvc_toolset)" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_key=$cacheKey" >> $env:GITHUB_OUTPUT
+          Write-Output "cache_release_tag=$($u.cache_release_tag)" >> $env:GITHUB_OUTPUT
           Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "[OK] Computed CACHE_KEY=$cacheKey (SDK=$($u.windows_sdk), Toolset=$($u.msvc_toolset))"
 
           $scDir = 'C:\sccache_bin'
           New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
@@ -197,13 +203,23 @@ jobs:
 
           # Restore sccache from Somethinggram master-cache-vault
           if (Test-Path target_repo/scripts/sccache_checkpoint_daemon.py) {
-            $env:GITHUB_REPOSITORY_OVERRIDE = '${{ inputs.target_repo }}'
-            python target_repo/scripts/sccache_checkpoint_daemon.py restore `
-              --cache-dir "C:\sccache_dir" `
-              --prefix "sccache-fi-tsb-native-$key" `
-              --fallback-prefix "sccache-fi-$key" `
-              --release-tag "${{ steps.sg_meta.outputs.cache_release_tag }}" || Write-Host "[INFO] sccache restore non-fatal"
+            $origRepo = $env:GITHUB_REPOSITORY
+            $env:GITHUB_REPOSITORY = '${{ inputs.target_repo }}'
+            try {
+              python target_repo/scripts/sccache_checkpoint_daemon.py restore `
+                --cache-dir "C:\sccache_dir" `
+                --prefix "sccache-fi-tsb-native-$key" `
+                --fallback-prefix "sccache-fi-$key" `
+                --release-tag "${{ steps.sg_meta.outputs.cache_release_tag }}"
+            } catch {
+              Write-Host "[INFO] sccache restore non-fatal: $_"
+            } finally {
+              $env:GITHUB_REPOSITORY = $origRepo
+            }
           }
+
+          # Activate pinned MSVC x64 + Windows SDK environment (matches master-cache-vault ABI)
+          pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/msvc_env.ps1 -Arch x64 -Sdk "${{ steps.sg_meta.outputs.windows_sdk }}" -Toolset "${{ steps.sg_meta.outputs.msvc_toolset }}"
 
           $useLld = [bool](Get-Command lld-link.exe -ErrorAction SilentlyContinue)
           $linkerFlags = if ($useLld) { '-D CMAKE_LINKER=lld-link.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' } else { '-D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' }
@@ -213,7 +229,6 @@ jobs:
           $ws = (Resolve-Path target_repo).Path
           @"
           @echo off
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           cd /d "$tbuild\tdesktop\Telegram" || exit /b 1
           call configure.bat -G "Ninja Multi-Config" -D TDESKTOP_API_TEST=ON -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$ws\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON $linkerFlags
           if errorlevel 1 exit /b %errorlevel%
