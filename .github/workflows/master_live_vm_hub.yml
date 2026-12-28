@@ -322,7 +322,8 @@ jobs:
             --repo "${{ github.repository }}" `
             --mirror-repo "${{ inputs.target_repo }}" `
             --step "Master-Hub-Fast-Build" `
-            --interval-minutes 2 `
+            --interval-minutes 15 `
+            --mirror-on-final-only `
             --eta-interval-sec 60 `
             --est-sec 480 `
             --link-est-sec 240 `
