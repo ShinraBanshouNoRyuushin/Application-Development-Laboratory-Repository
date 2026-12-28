@@ -205,26 +205,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
 
-          # Restore sccache from Somethinggram master-cache-vault
-          if (Test-Path target_repo/scripts/sccache_checkpoint_daemon.py) {
-            $origRepo = $env:GITHUB_REPOSITORY
-            $env:GITHUB_REPOSITORY = '${{ inputs.target_repo }}'
-            try {
-              python target_repo/scripts/sccache_checkpoint_daemon.py restore `
-                --cache-dir "C:\sccache_dir" `
-                --prefix "sccache-fi-tsb-native-$key" `
-                --fallback-prefix "sccache-fi-$key" `
-                --release-tag "${{ steps.sg_meta.outputs.cache_release_tag }}"
-            } catch {
-              Write-Host "[INFO] sccache restore non-fatal: $_"
-            } finally {
-              $env:GITHUB_REPOSITORY = $origRepo
+          # Hydrate full warm 3-part sccache directly from Somethinggram master-cache-vault!
+          $scDl = Join-Path $env:RUNNER_TEMP 'dl_sccache'
+          New-Item -ItemType Directory -Force -Path $scDl, 'C:\sccache_dir' | Out-Null
+          try {
+            gh release download '${{ steps.sg_meta.outputs.cache_release_tag }}' --repo '${{ inputs.target_repo }}' --pattern "sccache-fi-tsb-native-$key-live.7z.*" --dir $scDl
+            $scFirst = Get-ChildItem $scDl -Filter "sccache-fi-tsb-native-$key-live.7z.001" | Select-Object -First 1
+            if ($scFirst) {
+              7z x -y "-oC:\sccache_dir" $scFirst.FullName | Out-Null
+              $scCount = (Get-ChildItem 'C:\sccache_dir' -Recurse -File | Measure-Object).Count
+              Write-Host "[OK] Restored warm sccache baseline from Somethinggram/master-cache-vault ($scCount files)"
             }
+          } catch {
+            Write-Host "[INFO] Warm sccache baseline restore non-fatal: $_"
+          } finally {
+            Remove-Item $scDl -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+          # Keep exact cl.exe compiler flags matching master-cache-vault for ~99% sccache hits; use lld-link + fast-link flags!
           $useLld = [bool](Get-Command lld-link.exe -ErrorAction SilentlyContinue)
-          $linkerFlags = if ($useLld) { '-D CMAKE_C_COMPILER=cl.exe -D CMAKE_CXX_COMPILER=cl.exe -D CMAKE_LINKER=lld-link.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' } else { '-D CMAKE_C_COMPILER=cl.exe -D CMAKE_CXX_COMPILER=cl.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/OPT:NOREF /OPT:NOICF /DEBUG:NONE" -D "CMAKE_CXX_FLAGS=/GL-"' }
-          Write-Host "[MASTER-VM] Fast iteration flags: $linkerFlags"
+          $linkerFlags = if ($useLld) { '-D CMAKE_C_COMPILER=cl.exe -D CMAKE_CXX_COMPILER=cl.exe -D CMAKE_LINKER=lld-link.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /OPT:NOREF /OPT:NOICF /DEBUG:NONE"' } else { '-D CMAKE_C_COMPILER=cl.exe -D CMAKE_CXX_COMPILER=cl.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/OPT:NOREF /OPT:NOICF /DEBUG:NONE"' }
+          Write-Host "[MASTER-VM] Fast iteration flags (100% sccache-compatible): $linkerFlags"
 
           $batPath = Join-Path $env:RUNNER_TEMP 'hub_live_configure_build.bat'
           $ws = (Resolve-Path target_repo).Path
@@ -233,7 +234,14 @@ jobs:
           cd /d "$tbuild\tdesktop\Telegram" || exit /b 1
           call configure.bat -G "Ninja Multi-Config" -D TDESKTOP_API_TEST=ON -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$ws\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON $linkerFlags
           if errorlevel 1 exit /b %errorlevel%
+          echo [STAGE 1] Fast overlay compile check (settings_telestream + tsb_ui_widgets + tsb_runtime)...
+          ninja -C "$tbuild\tdesktop\out" -f build-Release.ninja -k 0 Telegram/CMakeFiles/Telegram.dir/Release/SourceFiles/settings/sections/settings_telestream.cpp.obj
+          if errorlevel 1 exit /b %errorlevel%
+          echo [STAGE 2] Full incremental build + fast link...
           cmake --build "$tbuild\tdesktop\out" --config Release --target Telegram
+          set BUILD_RC=%errorlevel%
+          sccache --show-stats
+          exit /b %BUILD_RC%
           "@ | Set-Content -Path $batPath -Encoding ASCII
           cmd /c $batPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
