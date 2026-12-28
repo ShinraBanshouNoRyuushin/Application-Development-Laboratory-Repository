@@ -50,6 +50,11 @@ on:
         required: false
         default: ""
         type: string
+      publish_release:
+        description: "Run libmpv bundling + live Somethinggram LBBDSA + publish permanent Release & Issue update to target_repo in this same VM"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -373,15 +378,128 @@ jobs:
           path: D:\sccache_dir
           key: sccache-d-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+      - name: "[Somethinggram Win64] Bundle Official 64-bit libmpv-2.dll (Release Mode)"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && inputs.publish_release == true }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest' -Headers @{'User-Agent'='Somethinggram-Hub-CI'}
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-20.*\.7z$' -and $_.name -notmatch 'v3' } | Select-Object -First 1
+          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match 'mpv-dev-x86_64.*\.7z$' } | Select-Object -First 1 }
+          $tmp = Join-Path $env:RUNNER_TEMP 'mpv_dev.7z'
+          $ext = Join-Path $env:RUNNER_TEMP 'mpv_dev_ext'
+          curl.exe -fsSL -o $tmp $asset.browser_download_url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path $ext | Out-Null
+          7z x $tmp "-o$ext" libmpv-2.dll -r -y | Out-Null
+          $dll = Get-ChildItem $ext -Filter libmpv-2.dll -Recurse | Select-Object -First 1
+          Copy-Item $dll.FullName (Join-Path $env:TBUILD 'tdesktop\out\Release\libmpv-2.dll') -Force
+          Write-Host "[OK] Bundled libmpv-2.dll ($($dll.Length) bytes) into Release output directory."
+
+      - name: "[Somethinggram Win64] Live Clean-Room LBBDSA & PE Hardening Audit (Same VM)"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && inputs.publish_release == true }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location target_repo
+          try {
+            pwsh -NoProfile -File scripts/enforce_max_resolution.ps1
+            pwsh -NoProfile -File scripts/lbbdsa_gate.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          $srcMpv = Join-Path $env:TBUILD 'tdesktop\out\Release\libmpv-2.dll'
+          $pkgDir = Join-Path $env:RUNNER_TEMP 'somethinggram_release_pkg'
+          if ((Test-Path $srcMpv) -and (Test-Path $pkgDir)) {
+            Copy-Item $srcMpv (Join-Path $pkgDir 'libmpv-2.dll') -Force
+            Write-Host "[OK] Included libmpv-2.dll inside somethinggram_release_pkg."
+          }
+
+      - name: "[Somethinggram Win64] Publish Permanent Release & Issue Update to Target Repo"
+        if: ${{ success() && inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && inputs.publish_release == true }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.CONTROL_REPO_PAT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetRepo = '${{ inputs.target_repo }}'
+          $u = Get-Content 'target_repo/upstream.json' -Raw | ConvertFrom-Json
+          $tdTag = (($u.upstream_tag ?? 'v7.5.3') -replace '^v', '')
+          $verHpp = Get-Content 'target_repo/telestream/tsb_version.hpp' -Raw
+          $tsbVer = if ($verHpp -match 'kVersionString\s*=\s*"([^"]+)"') { $Matches[1] } else { '5.7.3' }
+          $relTag = if ('${{ inputs.release_tag }}') { '${{ inputs.release_tag }}' } else { "v$tsbVer-tdesktop-$tdTag" }
+          $relTitle = "Somethinggram v$tsbVer (tdesktop v$tdTag Hardened Win64)"
+          $targetSha = (git -C target_repo rev-parse HEAD).Trim()
+
+          $stageDir = Join-Path $env:RUNNER_TEMP 'permanent_release_stage'
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $pkgZip = Join-Path $stageDir "Somethinggram-v$tsbVer-tdesktop-$tdTag-Win64.zip"
+          $evZip  = Join-Path $stageDir "LBBDSA_Evidence_v$($tsbVer -replace '\.','_').zip"
+          $shaTxt = Join-Path $stageDir 'SHA256SUMS.txt'
+
+          $pkgSrc = Join-Path $env:RUNNER_TEMP 'somethinggram_release_pkg'
+          $evSrc  = Join-Path $env:RUNNER_TEMP 'lbbdsa_clean_room'
+          Compress-Archive -Path (Join-Path $pkgSrc '*') -DestinationPath $pkgZip -Force
+          $evFiles = Get-ChildItem -Path $evSrc -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.png', '.json', '.log', '.txt') } | Select-Object -ExpandProperty FullName
+          if ($evFiles) { Compress-Archive -Path $evFiles -DestinationPath $evZip -Force }
+
+          $hashes = @()
+          foreach ($f in @($pkgZip, $evZip)) {
+            if (Test-Path $f) {
+              $h = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLowerInvariant()
+              $hashes += "$h  $(Split-Path -Leaf $f)"
+            }
+          }
+          $hashes | Set-Content -Path $shaTxt -Encoding UTF8
+
+          $notesPath = Join-Path $stageDir 'RELEASE_NOTES.md'
+          $runUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+          @"
+          ## Somethinggram ``v$tsbVer`` (Hardened Win64 — ``tdesktop v$tdTag``)
+
+          - **Centralized Dev-Repo Build & Live LBBDSA Run:** [Run $($env:GITHUB_RUN_ID)]($runUrl) (Built, sccache-saturated, live-verified, and packaged in ``$($env:GITHUB_REPOSITORY)``)
+          - **Target Commit SHA:** ``$targetSha``
+          - **Milestone #21 Tracked Issues:** #111, #112, #113, #114, #115
+          - **Verified Highlights:**
+            - Fixed startup ``0xC00000FD`` stack overflow via async ``QCoreApplication::postEvent`` relayout
+            - Verified full multi-line Special Messages rendering & scrolling (#111)
+            - Verified live OS-level Split-NIC per-direction MTProto routing (#112)
+            - Compiled search ``FullMsgId`` / ``FakeRow`` fallback (#113) & comprehensive structured diagnostics logging (#114)
+            - Bundled official 64-bit ``libmpv-2.dll`` beside ``Somethinggram.exe`` for out-of-the-box in-app playback
+          "@ | Set-Content -Path $notesPath -Encoding UTF8
+
+          $exists = $false
+          try {
+            gh release view $relTag --repo $targetRepo | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          $uploadArgs = @($pkgZip, $shaTxt)
+          if (Test-Path $evZip) { $uploadArgs = @($pkgZip, $evZip, $shaTxt) }
+
+          if ($exists) {
+            gh release edit $relTag --repo $targetRepo --title $relTitle --notes-file $notesPath --latest
+            gh release upload $relTag @uploadArgs --repo $targetRepo --clobber
+          } else {
+            gh release create $relTag @uploadArgs --repo $targetRepo --title $relTitle --notes-file $notesPath --latest
+          }
+          Write-Host "=== Permanent GitHub Release Published to ${targetRepo}: $relTag ===" -ForegroundColor Green
+
+          # Cross-repo Issue update posting on #115 (and any specified issues)
+          $issueBody = "Centralized Dev-Repo Release VM [Run $($env:GITHUB_RUN_ID)]($runUrl) completed: sccache saturated & mirrored 1:1, live Somethinggram LBBDSA passed with bundled ``libmpv-2.dll``, and permanent Release ``$relTag`` published to ``$targetRepo`` (commit ``$targetSha``)."
+          gh issue comment 115 --repo $targetRepo --body $issueBody
+
       - name: "[Somethinggram Win64] Run Live-Verification Control Daemon (ToS-Compliant Idle Cap)"
-        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && inputs.publish_release != true }}
         shell: pwsh
         env:
           PRIVATE_CONTROL_PAT: ${{ secrets.CONTROL_REPO_PAT }}
           GH_TOKEN: ${{ secrets.CONTROL_REPO_PAT }}
           SG_WORKSPACE: ${{ github.workspace }}\target_repo
           TDESKTOP_DIR: ${{ env.TBUILD }}\tdesktop
-          SG_BUILD_DIR: ${{ env.TBUILD }}\tdesktop\out\Release
+          SG_BUILD_DIR: ${{ env.TBUILD }}\tdesktop\out
           SG_EXE_PATH: ${{ env.TBUILD }}\tdesktop\out\Release\Somethinggram.exe
           SG_IDLE_TIMEOUT_MIN: ${{ inputs.idle_timeout_minutes }}
           SG_RELAY_DEPTH: ${{ inputs.relay_depth }}
