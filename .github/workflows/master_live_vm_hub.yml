@@ -173,21 +173,55 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/msvc_env.ps1 -Arch x64 -Sdk "$($u.windows_sdk)" -Toolset "$($u.msvc_toolset)"
           Write-Host "[OK] MSVC x64 + SDK $($u.windows_sdk) + Toolset $($u.msvc_toolset) exported to GITHUB_ENV/GITHUB_PATH for Step 9"
 
-      - name: "[Somethinggram Win64] Hydrate Prebuilt Libs, Upstream tdesktop Submodules & Fast Build (lld-link /GL-)"
+      - name: "[Somethinggram Win64] Restore sccache MSVC Compiler Cache (Actions Cache)"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
+        uses: actions/cache/restore@v6
+        with:
+          path: C:\sccache_dir
+          key: sccache-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-${{ hashFiles('target_repo/telestream/**', 'target_repo/patches/**') }}
+          restore-keys: |
+            sccache-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-
+            sccache-fi-${{ steps.sg_meta.outputs.cache_key }}-
+
+      - name: "[Somethinggram Win64] Hydrate Prebuilt Libs, Upstream Submodules, Bidirectional sccache & CMake Configure"
         if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.CONTROL_REPO_PAT }}
+          TDESKTOP_API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          TDESKTOP_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if (-not $env:TDESKTOP_API_ID -or -not $env:TDESKTOP_API_HASH) {
+            Write-Error "FATAL: TDESKTOP_API_ID and TDESKTOP_API_HASH secrets must be configured in Application-Development-Laboratory-Repository to match Somethinggram/master-cache-vault 1:1 (refusing cold -D TDESKTOP_API_TEST=ON build)."
+            exit 1
+          }
+
           $tbuild = Join-Path $env:USERPROFILE 'TBuild'
           New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
           $dlDir = Join-Path $env:RUNNER_TEMP 'dl_libs'
           New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
           $key = '${{ steps.sg_meta.outputs.cache_key }}'
+          $tag = '${{ steps.sg_meta.outputs.cache_release_tag }}'
 
-          gh release download '${{ steps.sg_meta.outputs.cache_release_tag }}' --repo '${{ inputs.target_repo }}' --pattern "$key-final.*" --dir $dlDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Hydrate prebuilt libs from Dev Lab master-cache-vault first, falling back to Somethinggram Master Cache Vault
+          $dlOk = $false
+          foreach ($srcRepo in @('${{ github.repository }}', '${{ inputs.target_repo }}')) {
+            try {
+              gh release download $tag --repo $srcRepo --pattern "$key-final.*" --dir $dlDir
+              if ($LASTEXITCODE -eq 0 -and (Get-ChildItem $dlDir -Filter "$key-final.7z.001" | Select-Object -First 1)) {
+                Write-Host "[OK] Downloaded prebuilt libs from $srcRepo/$tag"
+                $dlOk = $true
+                break
+              }
+            } catch {
+              Write-Host "[INFO] Prebuilt libs not in $srcRepo/$tag, checking fallback..."
+            }
+          }
+          if (-not $dlOk) {
+            Write-Error "Failed to download $key-final.* from either ${{ github.repository }} or ${{ inputs.target_repo }}"
+            exit 1
+          }
           $firstPart = Get-ChildItem $dlDir -Filter "$key-final.7z.001" | Select-Object -First 1
           7z x -y "-o$tbuild" $firstPart.FullName | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -205,47 +239,134 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output "TBUILD=$tbuild" >> $env:GITHUB_ENV
 
-          # Hydrate full warm 3-part sccache directly from Somethinggram master-cache-vault!
-          $scDl = Join-Path $env:RUNNER_TEMP 'dl_sccache'
-          New-Item -ItemType Directory -Force -Path $scDl, 'C:\sccache_dir' | Out-Null
-          try {
-            gh release download '${{ steps.sg_meta.outputs.cache_release_tag }}' --repo '${{ inputs.target_repo }}' --pattern "sccache-fi-tsb-native-$key-live.7z.*" --dir $scDl
-            $scFirst = Get-ChildItem $scDl -Filter "sccache-fi-tsb-native-$key-live.7z.001" | Select-Object -First 1
-            if ($scFirst) {
-              7z x -y "-oC:\sccache_dir" $scFirst.FullName | Out-Null
-              $scCount = (Get-ChildItem 'C:\sccache_dir' -Recurse -File | Measure-Object).Count
-              Write-Host "[OK] Restored warm sccache baseline from Somethinggram/master-cache-vault ($scCount files)"
-            }
-          } catch {
-            Write-Host "[INFO] Warm sccache baseline restore non-fatal: $_"
-          } finally {
-            Remove-Item $scDl -Recurse -Force -ErrorAction SilentlyContinue
-          }
+          # Hydrate warm sccache baseline from Dev Lab master-cache-vault with automatic Somethinggram Master Cache Vault fallback
+          python target_repo/scripts/sccache_checkpoint_daemon.py restore `
+            --cache-dir "C:\sccache_dir" `
+            --prefix "sccache-fi-tsb-native-$key" `
+            --fallback-prefix "sccache-fi-$key" `
+            --release-tag "$tag" `
+            --repo "${{ github.repository }}" `
+            --mirror-repo "${{ inputs.target_repo }}"
 
-          # Keep exact cl.exe compiler flags matching master-cache-vault for ~99% sccache hits; use lld-link + fast-link flags!
+          # Exact cl.exe flags matching Somethinggram/master-cache-vault 1:1 (TDESKTOP_API_ID + TDESKTOP_API_HASH); fast linker flags only!
           $useLld = [bool](Get-Command lld-link.exe -ErrorAction SilentlyContinue)
           $linkerFlags = if ($useLld) { '-D CMAKE_C_COMPILER=cl.exe -D CMAKE_CXX_COMPILER=cl.exe -D CMAKE_LINKER=lld-link.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /OPT:NOREF /OPT:NOICF /DEBUG:NONE"' } else { '-D CMAKE_C_COMPILER=cl.exe -D CMAKE_CXX_COMPILER=cl.exe -D "CMAKE_EXE_LINKER_FLAGS_RELEASE=/OPT:NOREF /OPT:NOICF /DEBUG:NONE"' }
-          Write-Host "[MASTER-VM] Fast iteration flags (100% sccache-compatible): $linkerFlags"
+          Write-Host "[MASTER-VM] Fast iteration flags (100% sccache-compatible with Somethinggram Master Vault): $linkerFlags"
 
-          $batPath = Join-Path $env:RUNNER_TEMP 'hub_live_configure_build.bat'
+          $batPath = Join-Path $env:RUNNER_TEMP 'hub_live_configure.bat'
           $ws = (Resolve-Path target_repo).Path
           @"
           @echo off
           cd /d "$tbuild\tdesktop\Telegram" || exit /b 1
-          call configure.bat -G "Ninja Multi-Config" -D TDESKTOP_API_TEST=ON -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$ws\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON $linkerFlags
-          if errorlevel 1 exit /b %errorlevel%
-          echo [STAGE 1] Fast overlay compile check (settings_telestream + tsb_ui_widgets + tsb_runtime)...
-          ninja -C "$tbuild\tdesktop\out" -f build-Release.ninja -k 0 Telegram/CMakeFiles/Telegram.dir/Release/SourceFiles/settings/sections/settings_telestream.cpp.obj
-          if errorlevel 1 exit /b %errorlevel%
-          echo [STAGE 2] Full incremental build + fast link...
-          cmake --build "$tbuild\tdesktop\out" --config Release --target Telegram
-          set BUILD_RC=%errorlevel%
-          sccache --show-stats
-          exit /b %BUILD_RC%
+          call configure.bat -G "Ninja Multi-Config" -D TDESKTOP_API_ID=%TDESKTOP_API_ID% -D TDESKTOP_API_HASH=%TDESKTOP_API_HASH% -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D CMAKE_C_COMPILER_LAUNCHER=sccache -D CMAKE_CXX_COMPILER_LAUNCHER=sccache -D CMAKE_PROJECT_INCLUDE="$ws\patches\pch_to_fi_shim.cmake" -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON $linkerFlags
+          exit /b %errorlevel%
           "@ | Set-Content -Path $batPath -Encoding ASCII
           cmd /c $batPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "[OK] Somethinggram fast live-iteration binary built in Master VM"
+          Write-Host "[OK] CMake configure complete (100% API_ID/API_HASH matched to Somethinggram Master Cache Vault)"
+
+      - name: "[Somethinggram Win64] Restore Read-Only Upstream Codegen Cache (Zero .obj Caching)"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
+        id: codegen_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\codegen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\gen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\ThirdParty\lib_zxcvbn\Release\zxcvbn_dictgen.exe
+          key: upstream-codegen-v1-${{ steps.sg_meta.outputs.cache_key }}-${{ hashFiles('target_repo/patches/apply_patches.py') }}
+
+      - name: "[Somethinggram Win64] Refresh Restored Codegen Timestamps (Exact-Key Hit Only)"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && steps.codegen_cache.outputs.cache-hit == 'true' }}
+        shell: pwsh
+        run: |
+          $now = Get-Date
+          $touched = 0
+          foreach ($cp in @(
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\codegen'),
+            (Join-Path $env:TBUILD 'tdesktop\out\Telegram\gen')
+          )) {
+            if (Test-Path $cp) {
+              Get-ChildItem $cp -Recurse -File | ForEach-Object { $_.LastWriteTime = $now; $touched++ }
+            }
+          }
+          Write-Host "[FAST] Read-only upstream codegen cache HIT — refreshed $touched generated/codegen files"
+
+      - name: "[Somethinggram Win64] Fast Build with Periodic 1:1 Mirrored sccache Checkpointing"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
+        id: sg_build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.CONTROL_REPO_PAT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = '${{ steps.sg_meta.outputs.cache_key }}'
+          $tag = '${{ steps.sg_meta.outputs.cache_release_tag }}'
+          $prefix = "sccache-fi-tsb-native-$key"
+
+          $buildBat = Join-Path $env:RUNNER_TEMP 'hub_live_build.bat'
+          @"
+          @echo off
+          echo [STAGE 1] Fast overlay compile check (settings_telestream.cpp.obj)...
+          ninja -C "$($env:TBUILD)\tdesktop\out" -f build-Release.ninja -k 0 Telegram/CMakeFiles/Telegram.dir/Release/SourceFiles/settings/sections/settings_telestream.cpp.obj
+          if errorlevel 1 exit /b %errorlevel%
+          echo [STAGE 2] Full incremental build + fast link...
+          cmake --build "$($env:TBUILD)\tdesktop\out" --config Release --target Telegram
+          exit /b %errorlevel%
+          "@ | Set-Content -Path $buildBat -Encoding ASCII
+
+          python target_repo/scripts/sccache_checkpoint_daemon.py run `
+            --cache-dir "C:\sccache_dir" `
+            --prefix "$prefix" `
+            --release-tag "$tag" `
+            --repo "${{ github.repository }}" `
+            --mirror-repo "${{ inputs.target_repo }}" `
+            --step "Master-Hub-Fast-Build" `
+            --interval-minutes 2 `
+            --eta-interval-sec 60 `
+            --est-sec 480 `
+            --link-est-sec 240 `
+            --soft-timeout-minutes 240 `
+            --run-id "${{ github.run_id }}" `
+            -- cmd /c "$buildBat"
+          $buildRc = $LASTEXITCODE
+
+          $stats = (& sccache --show-stats 2>&1) -join "`n"
+          Write-Host $stats
+          $misses = 0
+          if ($stats -match 'Cache misses\s+(\d+)') { $misses = [int]$Matches[1] }
+          Write-Output "sccache_misses=$misses" >> $env:GITHUB_OUTPUT
+          Write-Host "[FAST] sccache_misses=$misses"
+
+          if ($buildRc -ne 0) { exit $buildRc }
+
+          # If any new objects were compiled, promote permanent cache 1:1 to BOTH Dev Lab and Somethinggram master-cache-vault!
+          if ($misses -gt 0) {
+            python target_repo/scripts/sccache_checkpoint_daemon.py promote `
+              --cache-dir "C:\sccache_dir" `
+              --prefix "$prefix" `
+              --release-tag "$tag" `
+              --repo "${{ github.repository }}" `
+              --mirror-repo "${{ inputs.target_repo }}"
+          }
+          Write-Host "[OK] Somethinggram fast live-iteration binary built & cache 1:1 mirrored across both repos"
+
+      - name: "[Somethinggram Win64] Save Read-Only Upstream Codegen Cache (First Seed Only)"
+        if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && steps.codegen_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\codegen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\gen
+            C:\Users\runneradmin\TBuild\tdesktop\out\Telegram\ThirdParty\lib_zxcvbn\Release\zxcvbn_dictgen.exe
+          key: upstream-codegen-v1-${{ steps.sg_meta.outputs.cache_key }}-${{ hashFiles('target_repo/patches/apply_patches.py') }}
+
+      - name: "[Somethinggram Win64] Save Warm sccache to Actions Cache (Always on New Misses >= 50)"
+        if: ${{ always() && inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && (steps.sg_build.outputs.sccache_misses == '' || fromJSON(steps.sg_build.outputs.sccache_misses) >= 50) }}
+        uses: actions/cache/save@v6
+        with:
+          path: C:\sccache_dir
+          key: sccache-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: "[Somethinggram Win64] Run Live-Verification Control Daemon (ToS-Compliant Idle Cap)"
         if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
