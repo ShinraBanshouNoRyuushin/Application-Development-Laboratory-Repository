@@ -104,7 +104,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path target_repo/scripts/ci_win_disk_guard.ps1) {
-            pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/ci_win_disk_guard.ps1 -MinFreeGB 28
+            pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/ci_win_disk_guard.ps1 -MinFreeGB 38
           }
           if (Test-Path target_repo/scripts/enforce_max_resolution.ps1) {
             pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/enforce_max_resolution.ps1
@@ -148,14 +148,14 @@ jobs:
           Write-Host "[OK] Computed CACHE_KEY=$cacheKey (SDK=$($u.windows_sdk), Toolset=$($u.msvc_toolset))"
 
           $scDir = 'C:\sccache_bin'
-          New-Item -ItemType Directory -Force -Path $scDir, 'C:\sccache_dir' | Out-Null
+          New-Item -ItemType Directory -Force -Path $scDir, 'D:\sccache_dir' | Out-Null
           $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}
           $asset = $rel.assets | Where-Object { $_.name -like '*x86_64-pc-windows-msvc.zip' } | Select-Object -First 1
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\sccache.zip"
           Expand-Archive -Path "$env:RUNNER_TEMP\sccache.zip" -DestinationPath $scDir -Force
           $exe = Get-ChildItem $scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
           Write-Output "$($exe.DirectoryName)" >> $env:GITHUB_PATH
-          Write-Output "SCCACHE_DIR=C:\sccache_dir" >> $env:GITHUB_ENV
+          Write-Output "SCCACHE_DIR=D:\sccache_dir" >> $env:GITHUB_ENV
 
           $lld = Get-Command lld-link.exe -ErrorAction SilentlyContinue
           if (-not $lld) {
@@ -177,11 +177,10 @@ jobs:
         if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
         uses: actions/cache/restore@v6
         with:
-          path: C:\sccache_dir
-          key: sccache-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-${{ hashFiles('target_repo/telestream/**', 'target_repo/patches/**') }}
+          path: D:\sccache_dir
+          key: sccache-d-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-${{ hashFiles('target_repo/telestream/**', 'target_repo/patches/**') }}
           restore-keys: |
-            sccache-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-
-            sccache-fi-${{ steps.sg_meta.outputs.cache_key }}-
+            sccache-d-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-
 
       - name: "[Somethinggram Win64] Hydrate Prebuilt Libs, Upstream Submodules, Bidirectional sccache & CMake Configure"
         if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
@@ -241,7 +240,7 @@ jobs:
 
           # Hydrate warm sccache baseline from Dev Lab master-cache-vault with automatic Somethinggram Master Cache Vault fallback
           python target_repo/scripts/sccache_checkpoint_daemon.py restore `
-            --cache-dir "C:\sccache_dir" `
+            --cache-dir "D:\sccache_dir" `
             --prefix "sccache-fi-tsb-native-$key" `
             --fallback-prefix "sccache-fi-$key" `
             --release-tag "$tag" `
@@ -316,7 +315,7 @@ jobs:
           "@ | Set-Content -Path $buildBat -Encoding ASCII
 
           python target_repo/scripts/sccache_checkpoint_daemon.py run `
-            --cache-dir "C:\sccache_dir" `
+            --cache-dir "D:\sccache_dir" `
             --prefix "$prefix" `
             --release-tag "$tag" `
             --repo "${{ github.repository }}" `
@@ -344,7 +343,7 @@ jobs:
           # If any new objects were compiled, promote permanent cache 1:1 to BOTH Dev Lab and Somethinggram master-cache-vault!
           if ($misses -gt 0) {
             python target_repo/scripts/sccache_checkpoint_daemon.py promote `
-              --cache-dir "C:\sccache_dir" `
+              --cache-dir "D:\sccache_dir" `
               --prefix "$prefix" `
               --release-tag "$tag" `
               --repo "${{ github.repository }}" `
@@ -366,8 +365,8 @@ jobs:
         if: ${{ always() && inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && (steps.sg_build.outputs.sccache_misses == '' || fromJSON(steps.sg_build.outputs.sccache_misses) >= 50) }}
         uses: actions/cache/save@v6
         with:
-          path: C:\sccache_dir
-          key: sccache-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: D:\sccache_dir
+          key: sccache-d-fi-tsb-native-${{ steps.sg_meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: "[Somethinggram Win64] Run Live-Verification Control Daemon (ToS-Compliant Idle Cap)"
         if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
