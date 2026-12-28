@@ -168,7 +168,7 @@ jobs:
               Write-Host "[OK] Found LLVM lld-link"
             }
           }
-          Write-Output "SCCACHE_CACHE_SIZE=6G" >> $env:GITHUB_ENV
+          Write-Output "SCCACHE_CACHE_SIZE=12G" >> $env:GITHUB_ENV
           Write-Output "SCCACHE_IDLE_TIMEOUT=0" >> $env:GITHUB_ENV
           pwsh -NoProfile -ExecutionPolicy Bypass -File target_repo/scripts/msvc_env.ps1 -Arch x64 -Sdk "$($u.windows_sdk)" -Toolset "$($u.msvc_toolset)"
           Write-Host "[OK] MSVC x64 + SDK $($u.windows_sdk) + Toolset $($u.msvc_toolset) exported to GITHUB_ENV/GITHUB_PATH for Step 9"
@@ -197,7 +197,12 @@ jobs:
           }
 
           $tbuild = Join-Path $env:USERPROFILE 'TBuild'
-          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
+          $dTbuild = 'D:\TBuild'
+          New-Item -ItemType Directory -Force -Path $dTbuild | Out-Null
+          if (Test-Path $tbuild) { Remove-Item $tbuild -Recurse -Force }
+          cmd /c mklink /J "$tbuild" "$dTbuild"
+          if ($LASTEXITCODE -ne 0) { Write-Error "Failed to create NTFS junction $tbuild -> $dTbuild"; exit 1 }
+          Write-Host "[OK] NTFS Junction active: $tbuild -> $dTbuild (100% sccache path parity, 0 bytes on C:)" 
           $dlDir = Join-Path $env:RUNNER_TEMP 'dl_libs'
           New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
           $key = '${{ steps.sg_meta.outputs.cache_key }}'
