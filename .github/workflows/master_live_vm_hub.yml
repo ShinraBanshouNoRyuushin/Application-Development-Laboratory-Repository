@@ -202,12 +202,8 @@ jobs:
           }
 
           $tbuild = Join-Path $env:USERPROFILE 'TBuild'
-          $dTbuild = 'D:\TBuild'
-          New-Item -ItemType Directory -Force -Path $dTbuild | Out-Null
-          if (Test-Path $tbuild) { Remove-Item $tbuild -Recurse -Force }
-          cmd /c mklink /J "$tbuild" "$dTbuild"
-          if ($LASTEXITCODE -ne 0) { Write-Error "Failed to create NTFS junction $tbuild -> $dTbuild"; exit 1 }
-          Write-Host "[OK] NTFS Junction active: $tbuild -> $dTbuild (100% sccache path parity, 0 bytes on C:)" 
+          New-Item -ItemType Directory -Force -Path $tbuild | Out-Null
+          Write-Host "[OK] Native TBuild directory ready: $tbuild (100% sccache C:/Users/runneradmin/TBuild path parity)" 
           $dlDir = Join-Path $env:RUNNER_TEMP 'dl_libs'
           New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
           $key = '${{ steps.sg_meta.outputs.cache_key }}'
@@ -319,27 +315,37 @@ jobs:
           echo [STAGE 1] Fast overlay compile check (settings_telestream.cpp.obj)...
           ninja -C "$($env:TBUILD)\tdesktop\out" -f build-Release.ninja -k 0 Telegram/CMakeFiles/Telegram.dir/Release/SourceFiles/settings/sections/settings_telestream.cpp.obj
           if errorlevel 1 exit /b %errorlevel%
+          echo [STAGE 1 STATS] Checking sccache hit rate immediately...
+          sccache --show-stats
           echo [STAGE 2] Full incremental build + fast link...
           cmake --build "$($env:TBUILD)\tdesktop\out" --config Release --target Telegram
           exit /b %errorlevel%
           "@ | Set-Content -Path $buildBat -Encoding ASCII
 
-          python target_repo/scripts/sccache_checkpoint_daemon.py run `
-            --cache-dir "D:\sccache_dir" `
-            --prefix "$prefix" `
-            --release-tag "$tag" `
-            --repo "${{ github.repository }}" `
-            --mirror-repo "${{ inputs.target_repo }}" `
-            --step "Master-Hub-Fast-Build" `
-            --interval-minutes 15 `
-            --mirror-on-final-only `
-            --eta-interval-sec 60 `
-            --est-sec 480 `
-            --link-est-sec 240 `
-            --soft-timeout-minutes 240 `
-            --run-id "${{ github.run_id }}" `
-            -- cmd /c "$buildBat"
-          $buildRc = $LASTEXITCODE
+          $initialObjs = (Get-ChildItem -Path "D:\sccache_dir" -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
+          Write-Host "[FAST-BUILD] Initial warm sccache objects on disk: $initialObjs"
+          if ($initialObjs -ge 10000) {
+            Write-Host "[FAST-BUILD] Warm sccache detected ($initialObjs objs >= 10000) — bypassing mid-build 5 GB checkpoint uploads for 15-20 min end-to-end speed."
+            cmd /c "$buildBat"
+            $buildRc = $LASTEXITCODE
+          } else {
+            python target_repo/scripts/sccache_checkpoint_daemon.py run `
+              --cache-dir "D:\sccache_dir" `
+              --prefix "$prefix" `
+              --release-tag "$tag" `
+              --repo "${{ github.repository }}" `
+              --mirror-repo "${{ inputs.target_repo }}" `
+              --step "Master-Hub-Fast-Build" `
+              --interval-minutes 15 `
+              --mirror-on-final-only `
+              --eta-interval-sec 60 `
+              --est-sec 480 `
+              --link-est-sec 240 `
+              --soft-timeout-minutes 240 `
+              --run-id "${{ github.run_id }}" `
+              -- cmd /c "$buildBat"
+            $buildRc = $LASTEXITCODE
+          }
 
           $stats = (& sccache --show-stats 2>&1) -join "`n"
           Write-Host $stats
@@ -350,14 +356,16 @@ jobs:
 
           if ($buildRc -ne 0) { exit $buildRc }
 
-          # If any new objects were compiled, promote permanent cache 1:1 to BOTH Dev Lab and Somethinggram master-cache-vault!
-          if ($misses -gt 0) {
+          # Only promote permanent 5 GB cache vault when significant new objects (>= 50 misses) were compiled!
+          if ($misses -ge 50) {
             python target_repo/scripts/sccache_checkpoint_daemon.py promote `
               --cache-dir "D:\sccache_dir" `
               --prefix "$prefix" `
               --release-tag "$tag" `
               --repo "${{ github.repository }}" `
               --mirror-repo "${{ inputs.target_repo }}"
+          } else {
+            Write-Host "[FAST-BUILD] Skipping redundant 5 GB master-cache-vault re-upload (misses=$misses < 50; permanent vault already warm)."
           }
           Write-Host "[OK] Somethinggram fast live-iteration binary built & cache 1:1 mirrored across both repos"
 
@@ -381,9 +389,13 @@ jobs:
       - name: "[Somethinggram Win64] Bundle Official 64-bit libmpv-2.dll (Release Mode)"
         if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && inputs.publish_release == true }}
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.CONTROL_REPO_PAT }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest' -Headers @{'User-Agent'='Somethinggram-Hub-CI'}
+          $hdrs = @{'User-Agent'='Somethinggram-Hub-CI'}
+          if ($env:GH_TOKEN) { $hdrs['Authorization'] = "Bearer $($env:GH_TOKEN)" }
+          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest' -Headers $hdrs
           $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-20.*\.7z$' -and $_.name -notmatch 'v3' } | Select-Object -First 1
           if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match 'mpv-dev-x86_64.*\.7z$' } | Select-Object -First 1 }
           $tmp = Join-Path $env:RUNNER_TEMP 'mpv_dev.7z'
