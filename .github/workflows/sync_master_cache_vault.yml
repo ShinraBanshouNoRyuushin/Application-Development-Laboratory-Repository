@@ -1,0 +1,81 @@
+name: "Sync Master Cache Vault (1:1 Somethinggram <-> Dev Lab)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Master source repository"
+        required: true
+        default: "ShinraBanshouNoRyuushin/Somethinggram"
+      target_repo:
+        description: "Mirror destination repository"
+        required: true
+        default: "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository"
+      release_tag:
+        description: "Master Cache Vault release tag"
+        required: true
+        default: "master-cache-vault"
+
+permissions:
+  contents: write
+
+jobs:
+  mirror-master-cache-vault:
+    name: "Mirror master-cache-vault 1:1 (${{ inputs.source_repo }} -> ${{ inputs.target_repo }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Mirror all master-cache-vault assets 1:1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CONTROL_REPO_PAT }}
+          SRC: ${{ inputs.source_repo }}
+          DST: ${{ inputs.target_repo }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          SRC="${{ inputs.source_repo }}"
+          DST="${{ inputs.target_repo }}"
+          TAG="${{ inputs.release_tag }}"
+
+          if ! gh release view "$TAG" --repo "$DST" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$DST" --prerelease               --title "Master Cache Vault (1:1 Mirror of Somethinggram)"               --notes "1:1 bidirectional mirror of $SRC/$TAG. Somethinggram remains the canonical Master Cache Vault."
+          fi
+
+          python3 - << 'PYEOF'
+          import json, os, subprocess, tempfile
+
+          src = os.environ["SRC"]
+          dst = os.environ["DST"]
+          tag = os.environ["TAG"]
+
+          def get_assets(repo):
+              r = subprocess.run(["gh", "release", "view", tag, "--repo", repo, "--json", "assets"], capture_output=True, text=True, check=True)
+              return {a["name"]: int(a["size"]) for a in json.loads(r.stdout).get("assets", [])}
+
+          src_assets = get_assets(src)
+          dst_assets = get_assets(dst)
+          print(f"Source ({src}/{tag}): {len(src_assets)} assets | Dest ({dst}/{tag}): {len(dst_assets)} assets", flush=True)
+
+          copied = 0
+          skipped = 0
+          for name, size in sorted(src_assets.items()):
+              if dst_assets.get(name) == size:
+                  print(f"[SKIP] {name} ({size/1048576:.1f} MB) already 1:1 identical", flush=True)
+                  skipped += 1
+                  continue
+              with tempfile.TemporaryDirectory(prefix="vault_sync_") as td:
+                  print(f"[COPY] {name} ({size/1048576:.1f} MB) -> {dst}/{tag}...", flush=True)
+                  subprocess.run(["gh", "release", "download", tag, "--repo", src, "--pattern", name, "--dir", td], check=True)
+                  fp = os.path.join(td, name)
+                  assert os.path.getsize(fp) == size, f"Size mismatch downloading {name}"
+                  subprocess.run(["gh", "release", "upload", tag, "--repo", dst, "--clobber", fp], check=True)
+                  copied += 1
+                  print(f"[OK]   Mirrored {name}", flush=True)
+
+          # Verify 100% 1:1 parity
+          final_dst = get_assets(dst)
+          missing = [n for n, sz in src_assets.items() if final_dst.get(n) != sz]
+          assert not missing, f"Parity mismatch for: {missing}"
+          print(f"=== 100% 1:1 PARITY VERIFIED: copied={copied}, skipped={skipped}, total={len(src_assets)} ===", flush=True)
+          PYEOF
