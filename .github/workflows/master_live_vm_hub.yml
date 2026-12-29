@@ -169,6 +169,8 @@ jobs:
         id: sg_meta
         if: ${{ inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' }}
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $u = Get-Content target_repo/upstream.json -Raw | ConvertFrom-Json
@@ -187,9 +189,17 @@ jobs:
 
           $scDir = 'C:\sccache_bin'
           New-Item -ItemType Directory -Force -Path $scDir, 'D:\sccache_dir' | Out-Null
-          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers @{'User-Agent'='Somethinggram-CI'}
-          $asset = $rel.assets | Where-Object { $_.name -like '*x86_64-pc-windows-msvc.zip' } | Select-Object -First 1
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\sccache.zip"
+          $scHeaders = @{'User-Agent'='Somethinggram-CI'}
+          if ($env:GH_TOKEN) { $scHeaders['Authorization'] = "Bearer $env:GH_TOKEN" }
+          try {
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mozilla/sccache/releases/latest' -Headers $scHeaders
+            $asset = $rel.assets | Where-Object { $_.name -like '*x86_64-pc-windows-msvc.zip' } | Select-Object -First 1
+            $scUrl = $asset.browser_download_url
+          } catch {
+            Write-Host "[WARN] GitHub API lookup for sccache failed ($($_.Exception.Message)); falling back to pinned v0.10.0 release URL"
+            $scUrl = 'https://github.com/mozilla/sccache/releases/download/v0.10.0/sccache-v0.10.0-x86_64-pc-windows-msvc.zip'
+          }
+          Invoke-WebRequest -Uri $scUrl -OutFile "$env:RUNNER_TEMP\sccache.zip"
           Expand-Archive -Path "$env:RUNNER_TEMP\sccache.zip" -DestinationPath $scDir -Force
           $exe = Get-ChildItem $scDir -Recurse -Filter 'sccache.exe' | Select-Object -First 1
           Write-Output "$($exe.DirectoryName)" >> $env:GITHUB_PATH
