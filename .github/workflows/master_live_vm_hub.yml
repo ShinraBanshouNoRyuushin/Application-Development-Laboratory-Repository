@@ -423,7 +423,7 @@ jobs:
           key: upstream-codegen-v1-${{ steps.sg_meta.outputs.cache_key }}-${{ hashFiles('target_repo/patches/apply_patches.py') }}
 
       - name: "[Somethinggram Win64] Save Warm sccache to Actions Cache (Always on New Misses >= 50)"
-        if: ${{ always() && inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && (steps.sg_build.outputs.sccache_misses == '' || fromJSON(steps.sg_build.outputs.sccache_misses) >= 50) }}
+        if: ${{ always() && steps.sg_build.outcome != 'skipped' && steps.sg_build.outcome != 'cancelled' && inputs.target_repo == 'ShinraBanshouNoRyuushin/Somethinggram' && inputs.runner_os == 'windows-latest' && (steps.sg_build.outputs.sccache_misses == '' || fromJSON(steps.sg_build.outputs.sccache_misses) >= 50) }}
         uses: actions/cache/save@v6
         with:
           path: D:\sccache_dir
