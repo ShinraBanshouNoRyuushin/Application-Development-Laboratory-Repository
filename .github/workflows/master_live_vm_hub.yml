@@ -1,4 +1,5 @@
 name: Master Live-Verification VM Hub (Centralized Single-Instance Cross-OS + ToS-Compliant)
+run-name: ${{ inputs.activity_icon || '✈️' }} "${{ inputs.target_repo }}" -- ${{ inputs.activity_details || 'Master Live-Verification VM Hub' }}
 
 on:
   workflow_dispatch:
@@ -55,6 +56,21 @@ on:
         required: false
         default: false
         type: boolean
+      activity_icon:
+        description: "Canonical SOP v1.44 repo icon (e.g. ✈️ for Somethinggram)"
+        required: false
+        default: "✈️"
+        type: string
+      activity_details:
+        description: "Concise activity details for SOP v1.44 run-name"
+        required: false
+        default: "Master Live-Verification VM Hub"
+        type: string
+      why_executed:
+        description: "SOP v1.44 mandatory Why Executed description box"
+        required: false
+        default: "Centralized Master Live-Verification VM Hub build & LBBDSA verification."
+        type: string
 
 permissions:
   contents: read
@@ -71,12 +87,29 @@ env:
 
 jobs:
   master-live-vm:
-    name: Master Live-Verification VM (${{ inputs.runner_os }} / ${{ inputs.role }})
+    name: ${{ inputs.activity_icon || '✈️' }} "${{ inputs.target_repo }}" -- ${{ inputs.activity_details || 'Master Live-Verification VM' }} (${{ inputs.runner_os }} / ${{ inputs.role }})
     runs-on: ${{ inputs.runner_os }}
     timeout-minutes: 345
     steps:
       - name: Checkout Hub Blueprint (@v7)
         uses: actions/checkout@v7
+
+      - name: SOP v1.44 Activity Description Box & Canonical Icon Summary
+        shell: bash
+        run: |
+          {
+            echo '<p><img src="https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/svg/2708.svg" width="24" height="24" alt="[${{ inputs.activity_icon }}] ${{ inputs.target_repo }}" /> <strong>${{ inputs.activity_icon }} "${{ inputs.target_repo }}" -- ${{ inputs.activity_details }}</strong></p>'
+            echo ""
+            echo "> **Why Executed (SOP v1.44):** ${{ inputs.why_executed }}"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Target Repository | \`${{ inputs.target_repo }}\` |"
+            echo "| Target Branch | \`${{ inputs.target_branch }}\` |"
+            echo "| Runner OS / Role | \`${{ inputs.runner_os }}\` / \`${{ inputs.role }}\` |"
+            echo "| Tracked Issues | \`${{ inputs.issue_numbers }}\` |"
+            echo "| Publish Release | \`${{ inputs.publish_release }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Setup Python 3.12 (@v7)
         uses: actions/setup-python@v7
