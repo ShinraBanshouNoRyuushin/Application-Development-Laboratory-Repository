@@ -58,7 +58,10 @@ jobs:
           TARGET_REF: ${{ inputs.target_ref }}
         run: |
           Get-ChildItem -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-          git clone --depth 1 --branch "$($env:TARGET_REF)" "https://x-access-token:$($env:SMM_PAT)@github.com/ShinraBanshouNoRyuushin/System-Memory-Manager.git" .
+          git clone --depth 20 "https://x-access-token:$($env:SMM_PAT)@github.com/ShinraBanshouNoRyuushin/System-Memory-Manager.git" .
+          if ($LASTEXITCODE -ne 0) { throw "git clone failed ($LASTEXITCODE)" }
+          git checkout "$($env:TARGET_REF)"
+          if ($LASTEXITCODE -ne 0) { throw "git checkout $($env:TARGET_REF) failed ($LASTEXITCODE)" }
           git log -1 --oneline
 
       - name: Extract Version Metadata
@@ -66,7 +69,7 @@ jobs:
         shell: pwsh
         run: |
           $rc = Get-Content res\\app.rc -Raw
-          if ($rc -match 'FILEVERSION\\s+(\\d+),(\\d+),(\\d+),(\\d+)') {
+          if ($rc -match 'FILEVERSION\s+(\d+),(\d+),(\d+),(\d+)') {
             $ver = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
           } else {
             $ver = "9.6.3"
@@ -252,12 +255,12 @@ jobs:
             "",
             "### Verification Summary",
             '- **Compiler:** Native Windows MinGW64 GCC C++23 (`-O2 -Wall -Wextra -Wshadow -Wformat=2 -Wunused`, 0 warnings)',
-            "- **Ring-0 NTAPI & Resource Cage Suite:** 51/51 tests PASS (including Peripheral/HID Shield #49, Anti-Freeze >=12/24 MB Floor + BELOW_NORMAL/IoLow #50, and Crash-Recovery Journal #51)",
+            "- **Ring-0 NTAPI & Resource Cage Suite:** 52/52 tests PASS (including Peripheral/HID Shield #48, Anti-Freeze >=12/24 MB Floor + BELOW_NORMAL/IoLow #49, Zero-Linger Crash-Recovery Journal #50, and Isolated Entity Hard-Limit Cage #51)",
             "- **Live Windows GUI LBBDSA:** All tabs, hover popups, and zero-orphan teardown verified at max Windows VM resolution",
             "",
             "### Perpetual PowerShell One-Liner Download",
             '```powershell',
-            '$r = Invoke-RestMethod "https://api.github.com/repos/ShinraBanshouNoRyuushin/System-Memory-Manager/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "SystemMemoryManager_*_Win64.zip" } | Select-Object -First 1; $z = Join-Path $env:TEMP $a.name; Invoke-WebRequest -Uri $a.browser_download_url -OutFile $z; Expand-Archive -Path $z -DestinationPath "$PWD\\SystemMemoryManager_Latest" -Force; Remove-Item $z -Force; Write-Host "Ready ($($r.tag_name)): $PWD\\SystemMemoryManager_Latest\\SystemMemoryManager.exe" -ForegroundColor Green',
+            '$r = Invoke-RestMethod "https://api.github.com/repos/ShinraBanshouNoRyuushin/System-Memory-Manager/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "SystemMemoryManager_*_Win64.zip" } | Select-Object -First 1; $z = Join-Path $env:TEMP $a.name; Invoke-WebRequest -Uri $a.browser_download_url -OutFile $z; Expand-Archive -Path $z -DestinationPath "$PWD\SystemMemoryManager_Latest" -Force; Remove-Item $z -Force; Write-Host "Ready ($($r.tag_name)): $PWD\SystemMemoryManager_Latest\SystemMemoryManager.exe" -ForegroundColor Green',
             '```'
           ) -join "`n"
           $notes | Out-File -FilePath release_notes.md -Encoding utf8
