@@ -44,10 +44,10 @@ jobs:
             '',
             '## 🧠 "ShinraBanshouNoRyuushin/System-Memory-Manager" — Why This Activity Was Executed',
             '',
-            "- **Triggering Chat:** `07_System_Memory_Optimization_Tool` (`c_984f12fcd1262993`)",
-            "- **Target Repository:** `ShinraBanshouNoRyuushin/System-Memory-Manager` (`$($env:TARGET_REF)`)",
-            "- **Activity:** `$($env:ACT_DETAILS)`",
-            "- **Why Executed:** $($env:WHY_EXEC)",
+            '- **Triggering Chat:** `07_System_Memory_Optimization_Tool` (`c_984f12fcd1262993`)',
+            ('- **Target Repository:** `ShinraBanshouNoRyuushin/System-Memory-Manager` (`{0}`)' -f $env:TARGET_REF),
+            ('- **Activity:** `{0}`' -f $env:ACT_DETAILS),
+            ('- **Why Executed:** {0}' -f $env:WHY_EXEC),
             ''
           ) -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
@@ -245,13 +245,13 @@ jobs:
           $notes = @(
             "## System Memory Manager $($env:TAG) — Pure C++23 Native Ring-0 Engine (Win64)",
             "",
-            "Built and LBBDSA-verified centrally on **`windows-latest`** via `Application-Development-Laboratory-Repository` (Run #$($env:GITHUB_RUN_NUMBER) / `$($env:GITHUB_RUN_ID)`).",
+            ('Built and LBBDSA-verified centrally on **`windows-latest`** via `Application-Development-Laboratory-Repository` (Run #{0} / `{1}`).' -f $env:GITHUB_RUN_NUMBER, $env:GITHUB_RUN_ID),
             "",
             "### Tracked & Resolved GitHub Issues",
             ($issueLines -join "`n"),
             "",
             "### Verification Summary",
-            "- **Compiler:** Native Windows MinGW64 GCC C++23 (`-O2 -Wall -Wextra -Wshadow -Wformat=2 -Wunused`, 0 warnings)",
+            '- **Compiler:** Native Windows MinGW64 GCC C++23 (`-O2 -Wall -Wextra -Wshadow -Wformat=2 -Wunused`, 0 warnings)',
             "- **Ring-0 NTAPI & Resource Cage Suite:** 51/51 tests PASS (including Peripheral/HID Shield #49, Anti-Freeze >=12/24 MB Floor + BELOW_NORMAL/IoLow #50, and Crash-Recovery Journal #51)",
             "- **Live Windows GUI LBBDSA:** All tabs, hover popups, and zero-orphan teardown verified at max Windows VM resolution",
             "",
