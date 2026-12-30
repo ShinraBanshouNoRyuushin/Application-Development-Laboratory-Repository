@@ -6,6 +6,8 @@
 
 #include <QApplication>
 #include <QIcon>
+#include <QScrollArea>
+#include <QScrollBar>
 
 #include "db_guard.hpp"
 #include "gdrive_client.hpp"
@@ -130,6 +132,13 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
                 const auto p = shot_dir / kShotNames[i];
                 win.grab().save(QString::fromStdString(p.string()));
                 lines.push_back("SCREENSHOT_SAVED: " + p.string());
+            }
+            if (auto* sa = qobject_cast<QScrollArea*>(win.tabs()->widget(3))) {
+                sa->verticalScrollBar()->setValue(sa->verticalScrollBar()->maximum());
+                app.processEvents();
+                const auto pb = shot_dir / "tab3_settings_bottom.png";
+                win.grab().save(QString::fromStdString(pb.string()));
+                lines.push_back("SCREENSHOT_SAVED: " + pb.string());
             }
         }
         win.close();

@@ -195,6 +195,23 @@ QTableWidget, QListWidget {
     gridline-color: #1e293b;
     outline: none;
 }
+QListWidget::item {
+    padding: 6px 10px;
+    border-radius: 5px;
+    margin: 2px 4px;
+}
+QListWidget::item:selected {
+    background-color: #112a23;
+    border: 1px solid #10b981;
+    color: #f8fafc;
+}
+QListWidget::item:hover:!selected {
+    background-color: #162238;
+}
+QTableWidget::item:selected {
+    background-color: #112a23;
+    color: #f8fafc;
+}
 QHeaderView::section {
     background-color: #131f35;
     color: #cbd5e1;
@@ -623,6 +640,11 @@ QWidget* MainWindow::build_explorer_tab() {
     connect(hdr, &QWidget::customContextMenuRequested, this, &MainWindow::explorer_header_menu);
     hdr->setSectionResizeMode(QHeaderView::Interactive);
     hdr->setStretchLastSection(true);
+    file_table_->setColumnWidth(0, 250);
+    file_table_->setColumnWidth(1, 170);
+    file_table_->setColumnWidth(2, 105);
+    file_table_->setColumnWidth(3, 170);
+    file_table_->setColumnWidth(5, 100);
     apply_visible_columns();
 
     splitter->setStretchFactor(0, 1);
@@ -652,6 +674,9 @@ QWidget* MainWindow::build_contacts_tab() {
     contacts_table_ = new QTableWidget(0, 4, w);
     contacts_table_->setHorizontalHeaderLabels({"JID / Phone", "Resolved Display Name (Editable)", "LID", "Source"});
     contacts_table_->horizontalHeader()->setStretchLastSection(true);
+    contacts_table_->setColumnWidth(0, 240);
+    contacts_table_->setColumnWidth(1, 290);
+    contacts_table_->setColumnWidth(2, 220);
     contacts_table_->setAlternatingRowColors(true);
     contacts_table_->setSortingEnabled(true);
     lay->addWidget(contacts_table_, 1);
@@ -728,7 +753,7 @@ QWidget* MainWindow::build_settings_tab() {
     lay->addWidget(g_folders);
 
     // 3. Local Cache & Key
-    auto* g_local = new QGroupBox("Local Protected Cache & WhatsApp 64-Digit Encryption Key", container);
+    auto* g_local = new QGroupBox("Local Protected Cache && WhatsApp 64-Digit Encryption Key", container);
     auto* fl_l = new QGridLayout(g_local);
     ed_cache_dir_ = new QLineEdit(QString::fromStdString(cfg_.value("local_cache_dir", "")), g_local);
     ed_cache_dir_->setPlaceholderText("Blank = Fast local _local_cache next to EXE");
@@ -760,7 +785,7 @@ QWidget* MainWindow::build_settings_tab() {
     lay->addWidget(g_local);
 
     // 4. Options & Anti-Corruption
-    auto* g_opts = new QGroupBox("Sync Filters, Anti-Corruption Database & Elevation", container);
+    auto* g_opts = new QGroupBox("Sync Filters, Anti-Corruption Database && Elevation", container);
     auto* gl_o = new QGridLayout(g_opts);
     chk_media_ = new QCheckBox("Sync Media (Images, Videos, Documents, Audio)", g_opts);
     chk_media_->setChecked(cfg_.value("sync_media", true));
@@ -774,7 +799,7 @@ QWidget* MainWindow::build_settings_tab() {
     chk_sent_->setChecked(cfg_.value("include_sent_folder", true));
     chk_stickers_ = new QCheckBox("Skip WhatsApp Stickers (STK-* / .was)", g_opts);
     chk_stickers_->setChecked(cfg_.value("skip_stickers", false));
-    chk_refile_ = new QCheckBox("Auto-refile _Pending_Next_Backup & renamed chats", g_opts);
+    chk_refile_ = new QCheckBox("Auto-refile _Pending_Next_Backup && renamed chats", g_opts);
     chk_refile_->setChecked(cfg_.value("auto_refile_pending", true));
     chk_auto_sync_ = new QCheckBox("Background Cloud Auto-Sync", g_opts);
     chk_auto_sync_->setChecked(cfg_.value("cloud_auto_sync", false));
@@ -803,7 +828,7 @@ QWidget* MainWindow::build_settings_tab() {
     sp_workers_->setValue(cfg_.value("cloud_workers", 6));
     sp_workers_->setMinimumHeight(32);
 
-    auto* btn_heal = new QPushButton("Verify & Heal Databases", g_opts);
+    auto* btn_heal = new QPushButton("Verify && Heal Databases", g_opts);
     connect(btn_heal, &QPushButton::clicked, this, &MainWindow::verify_and_heal_db);
 
     spin_row->addWidget(new QLabel("Auto-Sync Interval (min):", g_opts));
