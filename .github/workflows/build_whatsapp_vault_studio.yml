@@ -48,10 +48,30 @@ jobs:
           windeployqt6 --release --no-translations --no-opengl-sw --no-system-d3d-compiler "$dist/WhatsAppVaultStudio.exe"
           if ($LASTEXITCODE -ne 0) { throw "windeployqt6 failed" }
 
-          # Copy every transitive UCRT64 DLL required by the executable and Qt plugins
-          $msys = "C:\msys64\usr\bin\bash.exe"
-          & $msys -lc "export PATH=/ucrt64/bin:\$PATH; ldd dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64/WhatsAppVaultStudio.exe dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64/platforms/*.dll 2>/dev/null | grep -i '/ucrt64/bin/' | awk '{print \$3}' | sort -u | xargs -r -I{} cp -u '{}' dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64/"
+          # Also include qoffscreen.dll so standalone --self-test works headless without MSYS2
+          New-Item -ItemType Directory -Force -Path "$dist/platforms" | Out-Null
+          Copy-Item "C:\msys64\ucrt64\share\qt6\plugins\platforms\qoffscreen.dll" "$dist/platforms/qoffscreen.dll" -Force
+
+          # Copy every transitive UCRT64 DLL required by the executable, Qt DLLs, and plugins (2 passes for full closure)
+          $script = @'
+          set -euo pipefail
+          export PATH="/ucrt64/bin:$PATH"
+          DIST="dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64"
+          for pass in 1 2; do
+            find "$DIST" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0 \
+              | xargs -0 -r ldd 2>/dev/null \
+              | awk '/\/ucrt64\/bin\// {print $3}' \
+              | sort -u \
+              | while IFS= read -r dll; do
+                  [ -f "$dll" ] && cp -u "$dll" "$DIST/"
+                done
+          done
+          echo "Bundled DLL count: $(ls -1 "$DIST"/*.dll | wc -l)"
+          '@
+          $script | Set-Content -Path "bundle_dlls.sh" -Encoding ascii -NoNewline
+          & "C:\msys64\usr\bin\bash.exe" -lc "bash ./bundle_dlls.sh"
           if ($LASTEXITCODE -ne 0) { throw "DLL bundling failed" }
+          Remove-Item "bundle_dlls.sh" -Force -ErrorAction SilentlyContinue
 
       - name: Run Clean-Room Offscreen Self-Test & 4-Tab Visual Capture
         shell: pwsh
