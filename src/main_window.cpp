@@ -1,0 +1,1246 @@
+#include "main_window.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <set>
+#include <sstream>
+#include <thread>
+
+#include <QAbstractItemView>
+#include <QAction>
+#include <QApplication>
+#include <QClipboard>
+#include <QCloseEvent>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QDialogButtonBox>
+#include <QFileDialog>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QMenu>
+#include <QMessageBox>
+#include <QScrollArea>
+#include <QSplitter>
+#include <QUrl>
+#include <QVBoxLayout>
+
+#include "gdrive_client.hpp"
+
+namespace wvs {
+
+namespace {
+
+struct ColumnDef {
+    const char* key;
+    const char* label;
+};
+
+constexpr std::array<ColumnDef, 14> kExplorerColumns = {{
+    {"file_name", "File Name"},
+    {"chat_name", "Chat / Group"},
+    {"category", "Category"},
+    {"date_time", "Date & Time"},
+    {"month", "Month"},
+    {"size_bytes", "Size"},
+    {"direction", "Direction"},
+    {"sender_jid", "Sender JID"},
+    {"mime_type", "MIME Type"},
+    {"caption", "Caption"},
+    {"message_id", "Message ID"},
+    {"duration_sec", "Duration (s)"},
+    {"dimensions", "Dimensions"},
+    {"drive_file_id", "Drive File ID"},
+}};
+
+class SortableTableItem : public QTableWidgetItem {
+public:
+    SortableTableItem(const QString& text, std::int64_t num_key, bool is_num)
+        : QTableWidgetItem(text), num_key_(num_key), is_num_(is_num), str_key_(text.toLower()) {}
+
+    bool operator<(const QTableWidgetItem& other) const override {
+        if (const auto* o = dynamic_cast<const SortableTableItem*>(&other)) {
+            if (is_num_ && o->is_num_) return num_key_ < o->num_key_;
+            return str_key_ < o->str_key_;
+        }
+        return QTableWidgetItem::operator<(other);
+    }
+
+private:
+    std::int64_t num_key_ = 0;
+    bool is_num_ = false;
+    QString str_key_;
+};
+
+std::string csv_escape(const std::string& s) {
+    if (s.find_first_of(",\"\r\n") == std::string::npos) return s;
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\"\"";
+        else out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+} // namespace
+
+const char* dark_stylesheet() {
+    return R"QSS(
+QMainWindow, QDialog, QWidget {
+    background-color: #0b1120;
+    color: #e2e8f0;
+    font-family: "Segoe UI", "Inter", sans-serif;
+    font-size: 13px;
+}
+QTabWidget::pane {
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    background-color: #0f172a;
+    padding: 8px;
+}
+QTabBar::tab {
+    background-color: #111827;
+    color: #94a3b8;
+    border: 1px solid #1e293b;
+    border-bottom: none;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+    padding: 9px 18px;
+    margin-right: 4px;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background-color: #0f172a;
+    color: #10b981;
+    border-color: #10b981;
+}
+QTabBar::tab:hover:!selected {
+    background-color: #1e293b;
+    color: #f1f5f9;
+}
+QGroupBox {
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    margin-top: 14px;
+    padding: 14px 12px 12px 12px;
+    font-weight: 600;
+    color: #34d399;
+    background-color: #0d1526;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 12px;
+    padding: 0 6px;
+}
+QLineEdit, QSpinBox, QTextEdit {
+    background-color: #0b1222;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 6px 10px;
+    min-height: 22px;
+    selection-background-color: #10b981;
+}
+QSpinBox {
+    min-height: 30px;
+    min-width: 96px;
+    padding: 4px 10px;
+}
+QLineEdit:focus, QSpinBox:focus, QTextEdit:focus {
+    border: 1px solid #10b981;
+}
+QPushButton {
+    background-color: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font-weight: 600;
+    min-height: 20px;
+}
+QPushButton:hover {
+    background-color: #273549;
+    border-color: #10b981;
+}
+QPushButton:pressed {
+    background-color: #0f172a;
+}
+QPushButton#PrimaryBtn {
+    background-color: #059669;
+    border-color: #10b981;
+    color: #ffffff;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #10b981;
+}
+QPushButton#DangerBtn {
+    background-color: #991b1b;
+    border-color: #ef4444;
+    color: #ffffff;
+}
+QPushButton#DangerBtn:hover {
+    background-color: #dc2626;
+}
+QTableWidget, QListWidget {
+    background-color: #0b1222;
+    alternate-background-color: #0f182c;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    gridline-color: #1e293b;
+    outline: none;
+}
+QHeaderView::section {
+    background-color: #131f35;
+    color: #cbd5e1;
+    border: none;
+    border-right: 1px solid #1e293b;
+    border-bottom: 1px solid #1e293b;
+    padding: 7px 10px;
+    font-weight: 600;
+}
+QProgressBar {
+    background-color: #111827;
+    border: 1px solid #1e293b;
+    border-radius: 7px;
+    text-align: center;
+    color: #f8fafc;
+    font-weight: 600;
+    min-height: 22px;
+}
+QProgressBar::chunk {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #34d399);
+    border-radius: 6px;
+}
+QCheckBox {
+    spacing: 8px;
+    color: #e2e8f0;
+}
+QCheckBox::indicator {
+    width: 17px;
+    height: 17px;
+    border-radius: 4px;
+    border: 1px solid #475569;
+    background-color: #0b1222;
+}
+QCheckBox::indicator:checked {
+    background-color: #10b981;
+    border-color: #34d399;
+}
+QScrollBar:vertical {
+    background: #0b1222;
+    width: 10px;
+    margin: 2px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical {
+    background: #334155;
+    min-height: 30px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #10b981;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QScrollBar:horizontal {
+    background: #0b1222;
+    height: 10px;
+    margin: 2px;
+    border-radius: 5px;
+}
+QScrollBar::handle:horizontal {
+    background: #334155;
+    min-width: 30px;
+    border-radius: 5px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #10b981;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+)QSS";
+}
+
+QString format_bytes_q(std::int64_t bytes) {
+    double n = static_cast<double>(std::max<std::int64_t>(0, bytes));
+    static constexpr const char* kUnits[] = {"B", "KB", "MB", "GB", "TB"};
+    int u = 0;
+    while (n >= 1024.0 && u < 4) {
+        n /= 1024.0;
+        ++u;
+    }
+    if (u == 0) return QString("%1 B").arg(static_cast<qlonglong>(bytes));
+    return QString("%1 %2").arg(n, 0, 'f', 2).arg(kUnits[u]);
+}
+
+QString format_eta_q(double seconds) {
+    const int s = std::max(0, static_cast<int>(std::llround(seconds)));
+    if (s < 60) return QString("%1s").arg(s);
+    const int m = s / 60;
+    const int sec = s % 60;
+    if (m < 60) return QString("%1m %2s").arg(m).arg(sec, 2, 10, QChar('0'));
+    const int h = m / 60;
+    return QString("%1h %2m").arg(h).arg(m % 60, 2, 10, QChar('0'));
+}
+
+StatCard::StatCard(const QString& title, const QString& value, const QString& accent, QWidget* parent)
+    : QFrame(parent) {
+    setStyleSheet(QString(
+        "QFrame { background-color: #111c33; border: 1px solid #1e293b; border-left: 4px solid %1; border-radius: 8px; padding: 10px; }")
+                      .arg(accent));
+    auto* lay = new QVBoxLayout(this);
+    lay->setContentsMargins(10, 8, 10, 8);
+    auto* t_lbl = new QLabel(title, this);
+    t_lbl->setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 600; border: none;");
+    v_lbl_ = new QLabel(value, this);
+    v_lbl_->setStyleSheet("color: #f8fafc; font-size: 20px; font-weight: 700; border: none;");
+    lay->addWidget(t_lbl);
+    lay->addWidget(v_lbl_);
+}
+
+void StatCard::set_value(const QString& value) {
+    v_lbl_->setText(value);
+}
+
+DriveFolderPickerDialog::DriveFolderPickerDialog(const nlohmann::json& cfg, const QString& title, QWidget* parent)
+    : QDialog(parent), cfg_(cfg), stack_({{"root", "My Drive"}}) {
+    setWindowTitle(title);
+    resize(560, 440);
+    auto* lay = new QVBoxLayout(this);
+    auto* top = new QHBoxLayout();
+    up_btn_ = new QPushButton("Up", this);
+    connect(up_btn_, &QPushButton::clicked, this, &DriveFolderPickerDialog::go_up);
+    path_lbl_ = new QLabel("My Drive", this);
+    path_lbl_->setStyleSheet("font-weight: 600; color: #34d399;");
+    top->addWidget(up_btn_);
+    top->addWidget(path_lbl_, 1);
+    lay->addLayout(top);
+
+    folder_list_ = new QListWidget(this);
+    connect(folder_list_, &QListWidget::itemDoubleClicked, this, &DriveFolderPickerDialog::open_item);
+    lay->addWidget(folder_list_, 1);
+
+    auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    connect(btns, &QDialogButtonBox::accepted, this, &DriveFolderPickerDialog::accept_selection);
+    connect(btns, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    lay->addWidget(btns);
+    load_current();
+}
+
+void DriveFolderPickerDialog::load_current() {
+    QStringList parts;
+    for (const auto& [_, nm] : stack_) parts << QString::fromStdString(nm);
+    path_lbl_->setText(parts.join(" / "));
+    up_btn_->setEnabled(stack_.size() > 1);
+    folder_list_->clear();
+    try {
+        auto client = build_gdrive_client(cfg_);
+        const auto children = client.list_children(stack_.back().first, true);
+        for (const auto& ch : children) {
+            auto* it = new QListWidgetItem(QString::fromStdString(ch.name), folder_list_);
+            it->setData(Qt::UserRole, QString::fromStdString(ch.id));
+        }
+    } catch (const std::exception& exc) {
+        QMessageBox::warning(this, "Google Drive Error", QString::fromUtf8(exc.what()));
+    }
+}
+
+void DriveFolderPickerDialog::go_up() {
+    if (stack_.size() > 1) {
+        stack_.pop_back();
+        load_current();
+    }
+}
+
+void DriveFolderPickerDialog::open_item(QListWidgetItem* item) {
+    if (!item) return;
+    const std::string fid = item->data(Qt::UserRole).toString().toStdString();
+    if (!fid.empty()) {
+        stack_.emplace_back(fid, item->text().toStdString());
+        load_current();
+    }
+}
+
+void DriveFolderPickerDialog::accept_selection() {
+    if (auto* cur = folder_list_->currentItem()) {
+        selected_id_ = cur->data(Qt::UserRole).toString().toStdString();
+        selected_name_ = cur->text().toStdString();
+    } else {
+        selected_id_ = stack_.back().first;
+        selected_name_ = stack_.back().second;
+    }
+    accept();
+}
+
+MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
+    : QMainWindow(parent), cfg_(std::move(cfg)), self_test_mode_(self_test_mode) {
+    const auto log_path = get_local_cache_dir(cfg_) / "vault_studio.log";
+    logger_ = std::make_unique<TraceLogger>(log_path, [this](const std::string& lvl, const std::string& msg) {
+        emit log_emitted(QString::fromStdString(lvl), QString::fromStdString(msg));
+    });
+
+    connect(this, &MainWindow::log_emitted, this, &MainWindow::append_log, Qt::QueuedConnection);
+    connect(this, &MainWindow::sync_progress_emitted, this, [this](int done, int total, const QString& msg, double eta) {
+        progress_bar_->setValue(static_cast<int>((static_cast<double>(done) / std::max(1, total)) * 100.0));
+        eta_label_->setText("ETA: " + format_eta_q(eta));
+        status_lbl_->setText(msg);
+    }, Qt::QueuedConnection);
+    connect(this, &MainWindow::sync_finished_emitted, this, [this](bool, int copied, int skipped, int errors) {
+        worker_running_ = false;
+        btn_sync_->setEnabled(true);
+        btn_refile_->setEnabled(true);
+        btn_stop_->setEnabled(false);
+        progress_bar_->setValue(100);
+        eta_label_->setText("ETA: Done");
+        status_lbl_->setText(QString("Sync complete — copied: %1, skipped: %2, errors: %3").arg(copied).arg(skipped).arg(errors));
+        logger_->success(status_lbl_->text().toStdString());
+        refresh_dashboard_stats();
+        refresh_explorer();
+        refresh_contacts();
+    }, Qt::QueuedConnection);
+    connect(this, &MainWindow::sync_failed_emitted, this, [this](const QString& err) {
+        worker_running_ = false;
+        btn_sync_->setEnabled(true);
+        btn_refile_->setEnabled(true);
+        btn_stop_->setEnabled(false);
+        eta_label_->setText("ETA: --");
+        status_lbl_->setText("Sync failed: " + err);
+        logger_->error(err.toStdString());
+    }, Qt::QueuedConnection);
+    connect(this, &MainWindow::refile_finished_emitted, this, [this](int moved) {
+        worker_running_ = false;
+        btn_refile_->setEnabled(true);
+        logger_->success("Refile complete: " + std::to_string(moved) + " files moved server-side.");
+        refresh_explorer();
+    }, Qt::QueuedConnection);
+    connect(this, &MainWindow::refile_failed_emitted, this, [this](const QString& err) {
+        worker_running_ = false;
+        btn_refile_->setEnabled(true);
+        logger_->error(err.toStdString());
+    }, Qt::QueuedConnection);
+    connect(this, &MainWindow::auth_finished_emitted, this, [this](const QString& email) {
+        btn_authorize_->setEnabled(true);
+        cloud_badge_->setText("Google Drive: " + email);
+        cloud_badge_->setStyleSheet("background-color: #064e3b; color: #34d399; border: 1px solid #10b981; border-radius: 14px; padding: 5px 14px; font-weight: 600;");
+        auth_status_lbl_->setText("Connected as " + email);
+        auth_status_lbl_->setStyleSheet("color: #34d399; font-weight: 600;");
+        logger_->success("Authorized Google Drive account: " + email.toStdString());
+    }, Qt::QueuedConnection);
+    connect(this, &MainWindow::auth_failed_emitted, this, [this](const QString& err) {
+        btn_authorize_->setEnabled(true);
+        auth_status_lbl_->setText("Authorization failed");
+        auth_status_lbl_->setStyleSheet("color: #f87171; font-weight: 600;");
+        QMessageBox::warning(this, "Google Drive Authorization Failed", err);
+    }, Qt::QueuedConnection);
+    connect(this, &MainWindow::preview_ready_emitted, this, [](const QString& p) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(p));
+    }, Qt::QueuedConnection);
+    connect(this, &MainWindow::preview_failed_emitted, this, [this](const QString& err) {
+        QMessageBox::warning(this, "Download Failed", err);
+    }, Qt::QueuedConnection);
+
+    setWindowTitle(QString("%1 v%2").arg(kAppName, kAppVersion));
+    resize(1180, 760);
+    app_icon_ = QIcon(":/icons/app_icon.ico");
+    if (!app_icon_.isNull()) setWindowIcon(app_icon_);
+
+    build_ui();
+    setup_tray();
+
+    auto_sync_timer_ = new QTimer(this);
+    connect(auto_sync_timer_, &QTimer::timeout, this, &MainWindow::start_sync);
+    if (cfg_.value("cloud_auto_sync", false)) {
+        auto_sync_timer_->start(std::max(1, cfg_.value("cloud_sync_interval_minutes", 15)) * 60 * 1000);
+    }
+
+    refresh_dashboard_stats();
+    refresh_explorer();
+    refresh_contacts();
+    update_cloud_badge();
+}
+
+MainWindow::~MainWindow() {
+    close_logger();
+}
+
+void MainWindow::close_logger() {
+    if (logger_) logger_->close();
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    stop_flag_ = true;
+    close_logger();
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::setup_tray() {
+    if (self_test_mode_ || !QSystemTrayIcon::isSystemTrayAvailable()) return;
+    tray_ = new QSystemTrayIcon(app_icon_, this);
+    auto* menu = new QMenu(this);
+    menu->addAction("Open WhatsApp Vault Studio", this, &QWidget::showNormal);
+    menu->addAction("Sync Google Drive Now", this, &MainWindow::start_sync);
+    menu->addSeparator();
+    menu->addAction("Quit", qApp, &QApplication::quit);
+    tray_->setContextMenu(menu);
+    tray_->setToolTip(QString("%1 v%2").arg(kAppName, kAppVersion));
+    tray_->show();
+}
+
+void MainWindow::build_ui() {
+    auto* root = new QWidget(this);
+    setCentralWidget(root);
+    auto* main_lay = new QVBoxLayout(root);
+    main_lay->setContentsMargins(14, 12, 14, 12);
+    main_lay->setSpacing(10);
+
+    auto* hdr = new QHBoxLayout();
+    auto* title_lbl = new QLabel(QString("%1  v%2").arg(kAppName, kAppVersion), this);
+    title_lbl->setStyleSheet("font-size: 19px; font-weight: 700; color: #f8fafc;");
+    hdr->addWidget(title_lbl);
+    hdr->addStretch(1);
+    cloud_badge_ = new QLabel("Google Drive: Not Connected", this);
+    cloud_badge_->setStyleSheet("background-color: #1e293b; color: #fbbf24; border: 1px solid #f59e0b; border-radius: 14px; padding: 5px 14px; font-weight: 600;");
+    hdr->addWidget(cloud_badge_);
+    main_lay->addLayout(hdr);
+
+    tabs_ = new QTabWidget(this);
+    tabs_->addTab(build_dashboard_tab(), "Dashboard && Sync");
+    tabs_->addTab(build_explorer_tab(), "Vault Explorer");
+    tabs_->addTab(build_contacts_tab(), "Contacts && LID Mapper");
+    tabs_->addTab(build_settings_tab(), "Settings && Google Drive");
+    main_lay->addWidget(tabs_, 1);
+}
+
+QWidget* MainWindow::build_dashboard_tab() {
+    auto* w = new QWidget(this);
+    auto* lay = new QVBoxLayout(w);
+    lay->setSpacing(12);
+
+    auto* cards = new QHBoxLayout();
+    card_files_ = new StatCard("Indexed Cloud Files", "0", "#10b981", w);
+    card_chats_ = new StatCard("Chats & Groups", "0", "#38bdf8", w);
+    card_size_ = new StatCard("Total Vault Size", "0 B", "#a78bfa", w);
+    card_db_ = new StatCard("Protected Local DB", "Healthy", "#34d399", w);
+    cards->addWidget(card_files_);
+    cards->addWidget(card_chats_);
+    cards->addWidget(card_size_);
+    cards->addWidget(card_db_);
+    lay->addLayout(cards);
+
+    auto* btn_row = new QHBoxLayout();
+    btn_sync_ = new QPushButton("Sync Google Drive Now", w);
+    btn_sync_->setObjectName("PrimaryBtn");
+    connect(btn_sync_, &QPushButton::clicked, this, &MainWindow::start_sync);
+
+    btn_refile_ = new QPushButton("Recategorize / Refile Pending", w);
+    connect(btn_refile_, &QPushButton::clicked, this, &MainWindow::start_recategorize);
+
+    btn_stop_ = new QPushButton("Stop", w);
+    btn_stop_->setObjectName("DangerBtn");
+    btn_stop_->setEnabled(false);
+    connect(btn_stop_, &QPushButton::clicked, this, &MainWindow::stop_sync);
+
+    btn_row->addWidget(btn_sync_);
+    btn_row->addWidget(btn_refile_);
+    btn_row->addWidget(btn_stop_);
+    btn_row->addStretch(1);
+    lay->addLayout(btn_row);
+
+    auto* prog_row = new QHBoxLayout();
+    progress_bar_ = new QProgressBar(w);
+    progress_bar_->setRange(0, 100);
+    progress_bar_->setValue(0);
+    eta_label_ = new QLabel("ETA: --", w);
+    eta_label_->setMinimumWidth(130);
+    eta_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    eta_label_->setStyleSheet("color: #34d399; font-weight: 700; padding-left: 8px;");
+    prog_row->addWidget(progress_bar_, 1);
+    prog_row->addWidget(eta_label_);
+    lay->addLayout(prog_row);
+
+    status_lbl_ = new QLabel("Ready for Cloud-to-Cloud Google Drive sync (C++23 native engine, zero media download bandwidth).", w);
+    status_lbl_->setStyleSheet("color: #94a3b8;");
+    lay->addWidget(status_lbl_);
+
+    log_box_ = new QTextEdit(w);
+    log_box_->setReadOnly(true);
+    lay->addWidget(log_box_, 1);
+    return w;
+}
+
+QWidget* MainWindow::build_explorer_tab() {
+    auto* w = new QWidget(this);
+    auto* lay = new QVBoxLayout(w);
+    lay->setSpacing(8);
+
+    auto* top = new QHBoxLayout();
+    chat_filter_ = new QLineEdit(w);
+    chat_filter_->setPlaceholderText("Filter chats or groups...");
+    connect(chat_filter_, &QLineEdit::textChanged, this, &MainWindow::filter_chat_list);
+
+    global_search_ = new QLineEdit(w);
+    global_search_->setPlaceholderText("Global search across ALL chats (filename, category, date, caption)...");
+    connect(global_search_, &QLineEdit::textChanged, this, &MainWindow::populate_explorer_table);
+
+    auto* btn_csv = new QPushButton("Export CSV", w);
+    connect(btn_csv, &QPushButton::clicked, this, &MainWindow::export_csv);
+    auto* btn_ref = new QPushButton("Refresh", w);
+    connect(btn_ref, &QPushButton::clicked, this, &MainWindow::refresh_explorer);
+
+    top->addWidget(chat_filter_, 2);
+    top->addWidget(global_search_, 4);
+    top->addWidget(btn_csv);
+    top->addWidget(btn_ref);
+    lay->addLayout(top);
+
+    auto* splitter = new QSplitter(Qt::Horizontal, w);
+    chat_list_ = new QListWidget(splitter);
+    chat_list_->setMinimumWidth(240);
+    connect(chat_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem*, QListWidgetItem*) { populate_explorer_table(); });
+
+    file_table_ = new QTableWidget(0, static_cast<int>(kExplorerColumns.size()), splitter);
+    QStringList hdrs;
+    for (const auto& c : kExplorerColumns) hdrs << QString::fromUtf8(c.label);
+    file_table_->setHorizontalHeaderLabels(hdrs);
+    file_table_->setAlternatingRowColors(true);
+    file_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    file_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    file_table_->setSortingEnabled(true);
+    file_table_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(file_table_, &QWidget::customContextMenuRequested, this, &MainWindow::explorer_row_menu);
+    connect(file_table_, &QTableWidget::cellDoubleClicked, this, &MainWindow::open_explorer_row_default);
+
+    auto* hdr = file_table_->horizontalHeader();
+    hdr->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(hdr, &QWidget::customContextMenuRequested, this, &MainWindow::explorer_header_menu);
+    hdr->setSectionResizeMode(QHeaderView::Interactive);
+    hdr->setStretchLastSection(true);
+    apply_visible_columns();
+
+    splitter->setStretchFactor(0, 1);
+    splitter->setStretchFactor(1, 3);
+    lay->addWidget(splitter, 1);
+
+    auto* tip = new QLabel("Tip: Click any column header to sort. Right-click a column header to show/hide WhatsApp DB columns. Double-click a file to open in Google Drive.", w);
+    tip->setStyleSheet("color: #64748b; font-size: 12px;");
+    lay->addWidget(tip);
+    return w;
+}
+
+QWidget* MainWindow::build_contacts_tab() {
+    auto* w = new QWidget(this);
+    auto* lay = new QVBoxLayout(w);
+    auto* top = new QHBoxLayout();
+    contact_search_ = new QLineEdit(w);
+    contact_search_->setPlaceholderText("Filter JID, phone, LID, or display name...");
+    connect(contact_search_, &QLineEdit::textChanged, this, &MainWindow::refresh_contacts);
+    auto* btn_save = new QPushButton("Save Custom Overrides", w);
+    btn_save->setObjectName("PrimaryBtn");
+    connect(btn_save, &QPushButton::clicked, this, &MainWindow::save_contact_overrides);
+    top->addWidget(contact_search_, 1);
+    top->addWidget(btn_save);
+    lay->addLayout(top);
+
+    contacts_table_ = new QTableWidget(0, 4, w);
+    contacts_table_->setHorizontalHeaderLabels({"JID / Phone", "Resolved Display Name (Editable)", "LID", "Source"});
+    contacts_table_->horizontalHeader()->setStretchLastSection(true);
+    contacts_table_->setAlternatingRowColors(true);
+    contacts_table_->setSortingEnabled(true);
+    lay->addWidget(contacts_table_, 1);
+    return w;
+}
+
+QWidget* MainWindow::build_settings_tab() {
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* container = new QWidget(scroll);
+    auto* lay = new QVBoxLayout(container);
+    lay->setSpacing(12);
+
+    // 1. OAuth
+    auto* g_oauth = new QGroupBox("Google Drive API v3 Authorization (OAuth 2.0 PKCE)", container);
+    auto* fl_o = new QGridLayout(g_oauth);
+    ed_client_id_ = new QLineEdit(QString::fromStdString(cfg_.value("gdrive_client_id", "")), g_oauth);
+    ed_client_id_->setPlaceholderText("Paste your Google Cloud Desktop OAuth Client ID");
+    ed_client_secret_ = new QLineEdit(QString::fromStdString(cfg_.value("gdrive_client_secret", "")), g_oauth);
+    ed_client_secret_->setEchoMode(QLineEdit::Password);
+    ed_client_secret_->setPlaceholderText("Paste your Google Cloud OAuth Client Secret");
+
+    auto* btn_show_sec = new QPushButton("Show", g_oauth);
+    btn_show_sec->setCheckable(true);
+    connect(btn_show_sec, &QPushButton::toggled, this, [this, btn_show_sec](bool chk) {
+        ed_client_secret_->setEchoMode(chk ? QLineEdit::Normal : QLineEdit::Password);
+        btn_show_sec->setText(chk ? "Hide" : "Show");
+    });
+    auto* btn_imp_sec = new QPushButton("Import client_secret.json...", g_oauth);
+    connect(btn_imp_sec, &QPushButton::clicked, this, &MainWindow::import_client_secret_json);
+
+    btn_authorize_ = new QPushButton("Authorize Google Drive", g_oauth);
+    btn_authorize_->setObjectName("PrimaryBtn");
+    connect(btn_authorize_, &QPushButton::clicked, this, &MainWindow::authorize_gdrive);
+    btn_disconnect_ = new QPushButton("Disconnect", g_oauth);
+    btn_disconnect_->setObjectName("DangerBtn");
+    connect(btn_disconnect_, &QPushButton::clicked, this, &MainWindow::disconnect_gdrive);
+    auth_status_lbl_ = new QLabel("Not authorized", g_oauth);
+    auth_status_lbl_->setStyleSheet("color: #fbbf24; font-weight: 600;");
+
+    fl_o->addWidget(new QLabel("OAuth Client ID:", g_oauth), 0, 0);
+    fl_o->addWidget(ed_client_id_, 0, 1, 1, 2);
+    fl_o->addWidget(btn_imp_sec, 0, 3);
+    fl_o->addWidget(new QLabel("OAuth Client Secret:", g_oauth), 1, 0);
+    fl_o->addWidget(ed_client_secret_, 1, 1, 1, 2);
+    fl_o->addWidget(btn_show_sec, 1, 3);
+    auto* act_row = new QHBoxLayout();
+    act_row->addWidget(btn_authorize_);
+    act_row->addWidget(btn_disconnect_);
+    act_row->addWidget(auth_status_lbl_, 1);
+    fl_o->addLayout(act_row, 2, 0, 1, 4);
+    lay->addWidget(g_oauth);
+
+    // 2. Drive folders
+    auto* g_folders = new QGroupBox("Google Drive Cloud Folders (FolderSync Source -> Organized Vault)", container);
+    auto* fl_f = new QGridLayout(g_folders);
+    ed_src_folder_ = new QLineEdit(QString::fromStdString(cfg_.value("gdrive_source_folder_id", "")), g_folders);
+    ed_src_folder_->setPlaceholderText("Google Drive Folder ID or URL for FolderSync Master WhatsApp folder");
+    auto* btn_b_src = new QPushButton("Browse Drive...", g_folders);
+    connect(btn_b_src, &QPushButton::clicked, this, [this]() { browse_drive_folder(true); });
+
+    ed_vault_folder_ = new QLineEdit(QString::fromStdString(cfg_.value("gdrive_vault_folder_id", "")), g_folders);
+    ed_vault_folder_->setPlaceholderText("Google Drive Folder ID or URL for Organized Vault Root");
+    auto* btn_b_vault = new QPushButton("Browse Drive...", g_folders);
+    connect(btn_b_vault, &QPushButton::clicked, this, [this]() { browse_drive_folder(false); });
+
+    fl_f->addWidget(new QLabel("FolderSync Source Folder:", g_folders), 0, 0);
+    fl_f->addWidget(ed_src_folder_, 0, 1);
+    fl_f->addWidget(btn_b_src, 0, 2);
+    fl_f->addWidget(new QLabel("Organized Vault Root:", g_folders), 1, 0);
+    fl_f->addWidget(ed_vault_folder_, 1, 1);
+    fl_f->addWidget(btn_b_vault, 1, 2);
+    lay->addWidget(g_folders);
+
+    // 3. Local Cache & Key
+    auto* g_local = new QGroupBox("Local Protected Cache & WhatsApp 64-Digit Encryption Key", container);
+    auto* fl_l = new QGridLayout(g_local);
+    ed_cache_dir_ = new QLineEdit(QString::fromStdString(cfg_.value("local_cache_dir", "")), g_local);
+    ed_cache_dir_->setPlaceholderText("Blank = Fast local _local_cache next to EXE");
+    auto* btn_b_cache = new QPushButton("Browse...", g_local);
+    connect(btn_b_cache, &QPushButton::clicked, this, &MainWindow::browse_local_cache);
+    auto* btn_imp_cfg = new QPushButton("Import config.json...", g_local);
+    connect(btn_imp_cfg, &QPushButton::clicked, this, &MainWindow::import_config_json);
+
+    ed_key_hex_ = new QLineEdit(QString::fromStdString(cfg_.value("crypt15_key_hex", "")), g_local);
+    ed_key_hex_->setEchoMode(QLineEdit::Password);
+    connect(ed_key_hex_, &QLineEdit::textChanged, this, &MainWindow::validate_key_indicator);
+    auto* btn_show_key = new QPushButton("Show", g_local);
+    btn_show_key->setCheckable(true);
+    connect(btn_show_key, &QPushButton::toggled, this, [this, btn_show_key](bool chk) {
+        ed_key_hex_->setEchoMode(chk ? QLineEdit::Normal : QLineEdit::Password);
+        btn_show_key->setText(chk ? "Hide" : "Show");
+    });
+    key_valid_lbl_ = new QLabel("", g_local);
+    validate_key_indicator();
+
+    fl_l->addWidget(new QLabel("Local Cache (_state / _staging):", g_local), 0, 0);
+    fl_l->addWidget(ed_cache_dir_, 0, 1);
+    fl_l->addWidget(btn_b_cache, 0, 2);
+    fl_l->addWidget(btn_imp_cfg, 0, 3);
+    fl_l->addWidget(new QLabel("64-Digit Backup Key:", g_local), 1, 0);
+    fl_l->addWidget(ed_key_hex_, 1, 1);
+    fl_l->addWidget(btn_show_key, 1, 2);
+    fl_l->addWidget(key_valid_lbl_, 1, 3);
+    lay->addWidget(g_local);
+
+    // 4. Options & Anti-Corruption
+    auto* g_opts = new QGroupBox("Sync Filters, Anti-Corruption Database & Elevation", container);
+    auto* gl_o = new QGridLayout(g_opts);
+    chk_media_ = new QCheckBox("Sync Media (Images, Videos, Documents, Audio)", g_opts);
+    chk_media_->setChecked(cfg_.value("sync_media", true));
+    chk_dbs_ = new QCheckBox("Sync Databases (msgstore.db.crypt15)", g_opts);
+    chk_dbs_->setChecked(cfg_.value("sync_databases", true));
+    chk_wa_ = new QCheckBox("Sync wa.db.crypt15 (Auto-resolve Contact Names)", g_opts);
+    chk_wa_->setChecked(cfg_.value("sync_wa_db", true));
+    chk_keep_db_ = new QCheckBox("Keep older Databases in _Database_Archive (never overwrite)", g_opts);
+    chk_keep_db_->setChecked(cfg_.value("keep_db_archive", true));
+    chk_sent_ = new QCheckBox("Include 'Sent' subfolder", g_opts);
+    chk_sent_->setChecked(cfg_.value("include_sent_folder", true));
+    chk_stickers_ = new QCheckBox("Skip WhatsApp Stickers (STK-* / .was)", g_opts);
+    chk_stickers_->setChecked(cfg_.value("skip_stickers", false));
+    chk_refile_ = new QCheckBox("Auto-refile _Pending_Next_Backup & renamed chats", g_opts);
+    chk_refile_->setChecked(cfg_.value("auto_refile_pending", true));
+    chk_auto_sync_ = new QCheckBox("Background Cloud Auto-Sync", g_opts);
+    chk_auto_sync_->setChecked(cfg_.value("cloud_auto_sync", false));
+    chk_admin_ = new QCheckBox("Always launch as Administrator (UAC)", g_opts);
+    chk_admin_->setChecked(cfg_.value("always_admin", false));
+
+    gl_o->addWidget(chk_media_, 0, 0);
+    gl_o->addWidget(chk_dbs_, 0, 1);
+    gl_o->addWidget(chk_wa_, 1, 0);
+    gl_o->addWidget(chk_keep_db_, 1, 1);
+    gl_o->addWidget(chk_sent_, 2, 0);
+    gl_o->addWidget(chk_stickers_, 2, 1);
+    gl_o->addWidget(chk_refile_, 3, 0);
+    gl_o->addWidget(chk_auto_sync_, 3, 1);
+    gl_o->addWidget(chk_admin_, 4, 0);
+
+    auto* spin_row = new QHBoxLayout();
+    spin_row->setSpacing(14);
+    sp_interval_ = new QSpinBox(g_opts);
+    sp_interval_->setRange(1, 1440);
+    sp_interval_->setValue(cfg_.value("cloud_sync_interval_minutes", 15));
+    sp_interval_->setMinimumHeight(32);
+
+    sp_workers_ = new QSpinBox(g_opts);
+    sp_workers_->setRange(1, 16);
+    sp_workers_->setValue(cfg_.value("cloud_workers", 6));
+    sp_workers_->setMinimumHeight(32);
+
+    auto* btn_heal = new QPushButton("Verify & Heal Databases", g_opts);
+    connect(btn_heal, &QPushButton::clicked, this, &MainWindow::verify_and_heal_db);
+
+    spin_row->addWidget(new QLabel("Auto-Sync Interval (min):", g_opts));
+    spin_row->addWidget(sp_interval_);
+    spin_row->addWidget(new QLabel("Cloud Workers:", g_opts));
+    spin_row->addWidget(sp_workers_);
+    spin_row->addStretch(1);
+    spin_row->addWidget(btn_heal);
+    gl_o->addLayout(spin_row, 5, 0, 1, 2);
+    lay->addWidget(g_opts);
+
+    auto* save_row = new QHBoxLayout();
+    save_row->addStretch(1);
+    auto* btn_save = new QPushButton("Save Settings", container);
+    btn_save->setObjectName("PrimaryBtn");
+    connect(btn_save, &QPushButton::clicked, this, [this]() { save_settings_from_ui(false); });
+    save_row->addWidget(btn_save);
+    lay->addLayout(save_row);
+    lay->addStretch(1);
+
+    scroll->setWidget(container);
+    return scroll;
+}
+
+void MainWindow::append_log(const QString& level, const QString& msg) {
+    QString color = "#cbd5e1";
+    if (level == "SUCCESS") color = "#34d399";
+    else if (level == "WARN") color = "#fbbf24";
+    else if (level == "ERROR") color = "#f87171";
+    const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss");
+    log_box_->append(QString("<span style='color:#64748b'>[%1]</span> <span style='color:%2'>[%3] %4</span>")
+                         .arg(ts, color, level, msg.toHtmlEscaped()));
+}
+
+void MainWindow::validate_key_indicator() {
+    const std::string raw = ed_key_hex_->text().toStdString();
+    int hex_cnt = 0;
+    for (unsigned char c : raw) if (std::isxdigit(c)) ++hex_cnt;
+    if (hex_cnt == 64) {
+        key_valid_lbl_->setText("Valid 64-hex");
+        key_valid_lbl_->setStyleSheet("color: #34d399; font-weight: 600;");
+    } else if (hex_cnt == 0) {
+        key_valid_lbl_->setText("Optional");
+        key_valid_lbl_->setStyleSheet("color: #94a3b8;");
+    } else {
+        key_valid_lbl_->setText(QString("%1/64 hex").arg(hex_cnt));
+        key_valid_lbl_->setStyleSheet("color: #f87171; font-weight: 600;");
+    }
+}
+
+void MainWindow::update_cloud_badge() {
+    auto client = build_gdrive_client(cfg_);
+    if (client.is_authorized()) {
+        cloud_badge_->setText("Google Drive: Authorized");
+        cloud_badge_->setStyleSheet("background-color: #064e3b; color: #34d399; border: 1px solid #10b981; border-radius: 14px; padding: 5px 14px; font-weight: 600;");
+        auth_status_lbl_->setText("Authorized (token active)");
+        auth_status_lbl_->setStyleSheet("color: #34d399; font-weight: 600;");
+    } else {
+        cloud_badge_->setText("Google Drive: Not Connected");
+        cloud_badge_->setStyleSheet("background-color: #1e293b; color: #fbbf24; border: 1px solid #f59e0b; border-radius: 14px; padding: 5px 14px; font-weight: 600;");
+        auth_status_lbl_->setText("Not authorized");
+        auth_status_lbl_->setStyleSheet("color: #fbbf24; font-weight: 600;");
+    }
+}
+
+void MainWindow::refresh_dashboard_stats() {
+    auto db = get_protected_db(cfg_);
+    const auto st = db.get_stats();
+    card_files_->set_value(QString::number(st.synced_files));
+    card_chats_->set_value(QString::number(st.chat_count));
+    card_size_->set_value(format_bytes_q(st.total_bytes));
+    card_db_->set_value(QString("Healthy (%1 snaps)").arg(st.snapshot_count));
+}
+
+void MainWindow::apply_visible_columns() {
+    std::set<std::string> vis;
+    if (cfg_.contains("visible_columns") && cfg_["visible_columns"].is_array()) {
+        for (const auto& v : cfg_["visible_columns"]) {
+            if (v.is_string()) vis.insert(v.get<std::string>());
+        }
+    }
+    if (vis.empty()) {
+        for (int i = 0; i < 6; ++i) vis.insert(kExplorerColumns[static_cast<size_t>(i)].key);
+    }
+    for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
+        file_table_->setColumnHidden(static_cast<int>(i), !vis.contains(kExplorerColumns[i].key));
+    }
+}
+
+void MainWindow::explorer_header_menu(const QPoint& pos) {
+    QMenu menu(this);
+    for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
+        QAction* act = menu.addAction(QString::fromUtf8(kExplorerColumns[i].label));
+        act->setCheckable(true);
+        act->setChecked(!file_table_->isColumnHidden(static_cast<int>(i)));
+        connect(act, &QAction::toggled, this, [this, idx = static_cast<int>(i)](bool checked) {
+            file_table_->setColumnHidden(idx, !checked);
+            nlohmann::json arr = nlohmann::json::array();
+            for (size_t c = 0; c < kExplorerColumns.size(); ++c) {
+                if (!file_table_->isColumnHidden(static_cast<int>(c))) arr.push_back(kExplorerColumns[c].key);
+            }
+            cfg_["visible_columns"] = arr;
+            if (!self_test_mode_) save_config(cfg_);
+        });
+    }
+    menu.exec(file_table_->horizontalHeader()->mapToGlobal(pos));
+}
+
+void MainWindow::refresh_explorer() {
+    auto db = get_protected_db(cfg_);
+    all_chats_ = db.get_chat_counts();
+    filter_chat_list();
+    populate_explorer_table();
+}
+
+void MainWindow::filter_chat_list() {
+    const QString q = chat_filter_->text().trimmed().toLower();
+    chat_list_->blockSignals(true);
+    chat_list_->clear();
+    int total = 0;
+    for (const auto& [_, cnt] : all_chats_) total += cnt;
+    auto* all_it = new QListWidgetItem(QString("All Chats (%1)").arg(total), chat_list_);
+    all_it->setData(Qt::UserRole, QString("__ALL__"));
+    for (const auto& [name, cnt] : all_chats_) {
+        const QString qn = QString::fromStdString(name);
+        if (!q.isEmpty() && !qn.toLower().contains(q)) continue;
+        auto* it = new QListWidgetItem(QString("%1 (%2)").arg(qn).arg(cnt), chat_list_);
+        it->setData(Qt::UserRole, qn);
+    }
+    chat_list_->setCurrentRow(0);
+    chat_list_->blockSignals(false);
+}
+
+void MainWindow::populate_explorer_table() {
+    auto* cur = chat_list_->currentItem();
+    const std::string chat_sel = cur ? cur->data(Qt::UserRole).toString().toStdString() : "__ALL__";
+    const std::string search = global_search_->text().trimmed().toStdString();
+    auto db = get_protected_db(cfg_);
+    current_rows_ = db.query_explorer_files(chat_sel, search);
+
+    file_table_->setSortingEnabled(false);
+    file_table_->setRowCount(static_cast<int>(current_rows_.size()));
+    for (int r = 0; r < static_cast<int>(current_rows_.size()); ++r) {
+        const auto& row = current_rows_[static_cast<size_t>(r)];
+        const QString dims = (row.width > 0 && row.height > 0) ? QString("%1x%2").arg(row.width).arg(row.height) : "";
+        auto* c0 = new SortableTableItem(QString::fromStdString(row.file_name), 0, false);
+        c0->setData(Qt::UserRole, r);
+        file_table_->setItem(r, 0, c0);
+        file_table_->setItem(r, 1, new SortableTableItem(QString::fromStdString(row.chat_name), 0, false));
+        file_table_->setItem(r, 2, new SortableTableItem(QString::fromStdString(row.category), 0, false));
+        file_table_->setItem(r, 3, new SortableTableItem(QString::fromStdString(row.date_time), row.timestamp_ms, true));
+        file_table_->setItem(r, 4, new SortableTableItem(QString::fromStdString(row.month), 0, false));
+        file_table_->setItem(r, 5, new SortableTableItem(format_bytes_q(row.size_bytes), row.size_bytes, true));
+        file_table_->setItem(r, 6, new SortableTableItem(QString::fromStdString(row.direction), 0, false));
+        file_table_->setItem(r, 7, new SortableTableItem(QString::fromStdString(row.sender_jid), 0, false));
+        file_table_->setItem(r, 8, new SortableTableItem(QString::fromStdString(row.mime_type), 0, false));
+        file_table_->setItem(r, 9, new SortableTableItem(QString::fromStdString(row.caption), 0, false));
+        file_table_->setItem(r, 10, new SortableTableItem(QString::fromStdString(row.message_id), 0, false));
+        file_table_->setItem(r, 11, new SortableTableItem(row.duration_sec ? QString::number(row.duration_sec) : "", row.duration_sec, true));
+        file_table_->setItem(r, 12, new SortableTableItem(dims, 0, false));
+        file_table_->setItem(r, 13, new SortableTableItem(QString::fromStdString(row.drive_file_id), 0, false));
+    }
+    file_table_->setSortingEnabled(true);
+}
+
+void MainWindow::open_explorer_row_default(int row_idx, int) {
+    auto* it = file_table_->item(row_idx, 0);
+    if (!it) return;
+    const int idx = it->data(Qt::UserRole).toInt();
+    if (idx < 0 || idx >= static_cast<int>(current_rows_.size())) return;
+    const auto& row = current_rows_[static_cast<size_t>(idx)];
+    const std::string url = !row.drive_web_link.empty() ? row.drive_web_link : drive_file_web_url(row.drive_file_id);
+    if (!url.empty()) {
+        QDesktopServices::openUrl(QUrl(QString::fromStdString(url)));
+    } else if (!row.local_path.empty()) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(row.local_path)));
+    }
+}
+
+void MainWindow::explorer_row_menu(const QPoint& pos) {
+    const int r = file_table_->currentRow();
+    if (r < 0) return;
+    auto* it = file_table_->item(r, 0);
+    if (!it) return;
+    const int idx = it->data(Qt::UserRole).toInt();
+    if (idx < 0 || idx >= static_cast<int>(current_rows_.size())) return;
+    const auto row = current_rows_[static_cast<size_t>(idx)];
+    const std::string url = !row.drive_web_link.empty() ? row.drive_web_link : drive_file_web_url(row.drive_file_id);
+
+    QMenu menu(this);
+    QAction* a_open = menu.addAction("Open in Google Drive");
+    QAction* a_dl = menu.addAction("Download & Open Locally");
+    QAction* a_copy = menu.addAction("Copy Google Drive Link");
+    QAction* chosen = menu.exec(file_table_->viewport()->mapToGlobal(pos));
+    if (chosen == a_open && !url.empty()) {
+        QDesktopServices::openUrl(QUrl(QString::fromStdString(url)));
+    } else if (chosen == a_copy && !url.empty()) {
+        QApplication::clipboard()->setText(QString::fromStdString(url));
+        logger_->info("Copied Google Drive link to clipboard.");
+    } else if (chosen == a_dl && !row.drive_file_id.empty()) {
+        auto cfg_copy = cfg_;
+        std::thread([this, cfg_copy, fid = row.drive_file_id, fn = row.file_name]() {
+            try {
+                const auto p = download_drive_file_for_preview(cfg_copy, fid, fn);
+                emit preview_ready_emitted(QString::fromStdString(p.string()));
+            } catch (const std::exception& exc) {
+                emit preview_failed_emitted(QString::fromUtf8(exc.what()));
+            }
+        }).detach();
+    }
+}
+
+void MainWindow::export_csv() {
+    const QString out_p = QFileDialog::getSaveFileName(this, "Export Vault Explorer CSV", "whatsapp_vault_export.csv", "CSV Files (*.csv)");
+    if (out_p.isEmpty()) return;
+    auto db = get_protected_db(cfg_);
+    const auto rows = db.query_explorer_files();
+    std::ofstream f(out_p.toStdString());
+    f << "\xEF\xBB\xBF";
+    for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
+        if (i) f << ',';
+        f << csv_escape(kExplorerColumns[i].label);
+    }
+    f << '\n';
+    for (const auto& r : rows) {
+        const std::string dims = (r.width > 0 && r.height > 0) ? (std::to_string(r.width) + "x" + std::to_string(r.height)) : "";
+        f << csv_escape(r.file_name) << ',' << csv_escape(r.chat_name) << ',' << csv_escape(r.category) << ','
+          << csv_escape(r.date_time) << ',' << csv_escape(r.month) << ',' << r.size_bytes << ','
+          << csv_escape(r.direction) << ',' << csv_escape(r.sender_jid) << ',' << csv_escape(r.mime_type) << ','
+          << csv_escape(r.caption) << ',' << csv_escape(r.message_id) << ',' << r.duration_sec << ','
+          << csv_escape(dims) << ',' << csv_escape(r.drive_file_id) << '\n';
+    }
+    logger_->success("Exported " + std::to_string(rows.size()) + " rows to " + out_p.toStdString());
+}
+
+void MainWindow::refresh_contacts() {
+    auto db = get_protected_db(cfg_);
+    const auto rows = db.query_contacts_lid(contact_search_->text().trimmed().toStdString());
+    contacts_table_->setSortingEnabled(false);
+    contacts_table_->setRowCount(static_cast<int>(rows.size()));
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+        auto* c0 = new QTableWidgetItem(QString::fromStdString(rows[static_cast<size_t>(i)].jid));
+        c0->setFlags(c0->flags() & ~Qt::ItemIsEditable);
+        auto* c1 = new QTableWidgetItem(QString::fromStdString(rows[static_cast<size_t>(i)].display_name));
+        auto* c2 = new QTableWidgetItem(QString::fromStdString(rows[static_cast<size_t>(i)].lid));
+        c2->setFlags(c2->flags() & ~Qt::ItemIsEditable);
+        auto* c3 = new QTableWidgetItem(QString::fromStdString(rows[static_cast<size_t>(i)].source));
+        c3->setFlags(c3->flags() & ~Qt::ItemIsEditable);
+        contacts_table_->setItem(i, 0, c0);
+        contacts_table_->setItem(i, 1, c1);
+        contacts_table_->setItem(i, 2, c2);
+        contacts_table_->setItem(i, 3, c3);
+    }
+    contacts_table_->setSortingEnabled(true);
+}
+
+void MainWindow::save_contact_overrides() {
+    nlohmann::json cmap = cfg_.contains("contacts_map") && cfg_["contacts_map"].is_object()
+                              ? cfg_["contacts_map"]
+                              : nlohmann::json::object();
+    auto db = get_protected_db(cfg_);
+    for (int i = 0; i < contacts_table_->rowCount(); ++i) {
+        const std::string jid = contacts_table_->item(i, 0)->text().trimmed().toStdString();
+        const std::string name = contacts_table_->item(i, 1)->text().trimmed().toStdString();
+        if (!jid.empty() && !name.empty()) {
+            cmap[jid] = name;
+            const auto at = jid.find('@');
+            db.upsert_contact_lid({jid, name, at != std::string::npos ? jid.substr(0, at) : jid, "", "override", ""});
+        }
+    }
+    cfg_["contacts_map"] = cmap;
+    save_config(cfg_);
+    logger_->success("Saved contact & LID name overrides.");
+}
+
+void MainWindow::import_client_secret_json() {
+    const QString p = QFileDialog::getOpenFileName(this, "Import Google Cloud client_secret.json", "", "JSON Files (*.json)");
+    if (p.isEmpty()) return;
+    try {
+        auto [cid, csec] = load_client_secrets_json(p.toStdString());
+        ed_client_id_->setText(QString::fromStdString(cid));
+        ed_client_secret_->setText(QString::fromStdString(csec));
+        logger_->success("Imported Google Cloud OAuth Client ID and Secret.");
+    } catch (const std::exception& exc) {
+        QMessageBox::warning(this, "Invalid JSON", QString::fromUtf8(exc.what()));
+    }
+}
+
+void MainWindow::import_config_json() {
+    const QString p = QFileDialog::getOpenFileName(this, "Import Existing config.json", "", "JSON Files (*.json)");
+    if (p.isEmpty()) return;
+    try {
+        std::ifstream f(p.toStdString());
+        const auto loaded = nlohmann::json::parse(f);
+        if (loaded.is_object()) {
+            for (const auto& [k, v] : loaded.items()) cfg_[k] = v;
+            save_config(cfg_);
+            ed_key_hex_->setText(QString::fromStdString(cfg_.value("crypt15_key_hex", "")));
+            ed_cache_dir_->setText(QString::fromStdString(cfg_.value("local_cache_dir", "")));
+            logger_->success("Imported config.json settings.");
+        }
+    } catch (const std::exception& exc) {
+        QMessageBox::warning(this, "Import Failed", QString::fromUtf8(exc.what()));
+    }
+}
+
+void MainWindow::browse_local_cache() {
+    const QString d = QFileDialog::getExistingDirectory(this, "Select Local Cache Directory");
+    if (!d.isEmpty()) ed_cache_dir_->setText(d);
+}
+
+void MainWindow::browse_drive_folder(bool is_source) {
+    save_settings_from_ui(true);
+    if (!build_gdrive_client(cfg_).is_authorized()) {
+        QMessageBox::information(this, "Authorize First", "Please authorize Google Drive before browsing Drive folders.");
+        return;
+    }
+    DriveFolderPickerDialog dlg(cfg_, is_source ? "Select FolderSync Source Folder" : "Select Organized Vault Root", this);
+    if (dlg.exec() == QDialog::Accepted && !dlg.selected_id().empty()) {
+        if (is_source) {
+            ed_src_folder_->setText(QString::fromStdString(dlg.selected_id()));
+            cfg_["gdrive_source_folder_name"] = dlg.selected_name();
+        } else {
+            ed_vault_folder_->setText(QString::fromStdString(dlg.selected_id()));
+            cfg_["gdrive_vault_folder_name"] = dlg.selected_name();
+        }
+    }
+}
+
+void MainWindow::authorize_gdrive() {
+    save_settings_from_ui(true);
+    if (cfg_.value("gdrive_client_id", "").empty()) {
+        QMessageBox::warning(this, "Missing Client ID", "Please enter your OAuth Client ID or import client_secret.json first.");
+        return;
+    }
+    btn_authorize_->setEnabled(false);
+    auth_status_lbl_->setText("Waiting for browser authorization...");
+    auto cfg_copy = cfg_;
+    std::thread([this, cfg_copy]() {
+        try {
+            auto client = build_gdrive_client(cfg_copy);
+            const auto about = client.authorize_interactive(180);
+            std::string email = "Connected";
+            if (about.contains("user") && about["user"].is_object()) {
+                email = about["user"].value("emailAddress", about["user"].value("displayName", "Connected"));
+            }
+            emit auth_finished_emitted(QString::fromStdString(email));
+        } catch (const std::exception& exc) {
+            emit auth_failed_emitted(QString::fromUtf8(exc.what()));
+        }
+    }).detach();
+}
+
+void MainWindow::disconnect_gdrive() {
+    build_gdrive_client(cfg_).disconnect();
+    update_cloud_badge();
+    logger_->info("Disconnected Google Drive account token.");
+}
+
+void MainWindow::verify_and_heal_db() {
+    auto db = get_protected_db(cfg_);
+    const auto res = db.verify_and_heal();
+    refresh_dashboard_stats();
+    QMessageBox::information(this, "Database Integrity Check", QString::fromStdString(res.detail));
+}
+
+void MainWindow::save_settings_from_ui(bool silent) {
+    cfg_["gdrive_client_id"] = ed_client_id_->text().trimmed().toStdString();
+    cfg_["gdrive_client_secret"] = ed_client_secret_->text().trimmed().toStdString();
+    cfg_["gdrive_source_folder_id"] = parse_drive_folder_id(ed_src_folder_->text().toStdString());
+    cfg_["gdrive_vault_folder_id"] = parse_drive_folder_id(ed_vault_folder_->text().toStdString());
+    cfg_["local_cache_dir"] = ed_cache_dir_->text().trimmed().toStdString();
+    cfg_["crypt15_key_hex"] = ed_key_hex_->text().trimmed().toStdString();
+    cfg_["sync_media"] = chk_media_->isChecked();
+    cfg_["sync_databases"] = chk_dbs_->isChecked();
+    cfg_["sync_wa_db"] = chk_wa_->isChecked();
+    cfg_["keep_db_archive"] = chk_keep_db_->isChecked();
+    cfg_["include_sent_folder"] = chk_sent_->isChecked();
+    cfg_["skip_stickers"] = chk_stickers_->isChecked();
+    cfg_["auto_refile_pending"] = chk_refile_->isChecked();
+    cfg_["cloud_auto_sync"] = chk_auto_sync_->isChecked();
+    cfg_["always_admin"] = chk_admin_->isChecked();
+    cfg_["cloud_sync_interval_minutes"] = sp_interval_->value();
+    cfg_["cloud_workers"] = sp_workers_->value();
+    if (!self_test_mode_) save_config(cfg_);
+    auto_sync_timer_->stop();
+    if (cfg_.value("cloud_auto_sync", false)) {
+        auto_sync_timer_->start(std::max(1, cfg_.value("cloud_sync_interval_minutes", 15)) * 60 * 1000);
+    }
+    if (!silent) logger_->success("Saved settings to config.json.");
+}
+
+void MainWindow::start_sync() {
+    if (worker_running_.exchange(true)) return;
+    save_settings_from_ui(true);
+    stop_flag_ = false;
+    btn_sync_->setEnabled(false);
+    btn_refile_->setEnabled(false);
+    btn_stop_->setEnabled(true);
+    progress_bar_->setValue(0);
+    eta_label_->setText("ETA: calculating...");
+    auto cfg_copy = cfg_;
+    std::thread([this, cfg_copy]() {
+        try {
+            const auto res = sync_google_drive_vault(
+                cfg_copy,
+                logger_.get(),
+                [this](int d, int t, const std::string& msg, double eta) {
+                    emit sync_progress_emitted(d, t, QString::fromStdString(msg), eta);
+                },
+                &stop_flag_);
+            emit sync_finished_emitted(res.cancelled, res.copied, res.skipped, res.errors);
+        } catch (const std::exception& exc) {
+            emit sync_failed_emitted(QString::fromUtf8(exc.what()));
+        }
+    }).detach();
+}
+
+void MainWindow::start_recategorize() {
+    if (worker_running_.exchange(true)) return;
+    save_settings_from_ui(true);
+    stop_flag_ = false;
+    btn_refile_->setEnabled(false);
+    auto cfg_copy = cfg_;
+    std::thread([this, cfg_copy]() {
+        try {
+            const int moved = recategorize_google_drive_vault(cfg_copy, logger_.get(), &stop_flag_);
+            emit refile_finished_emitted(moved);
+        } catch (const std::exception& exc) {
+            emit refile_failed_emitted(QString::fromUtf8(exc.what()));
+        }
+    }).detach();
+}
+
+void MainWindow::stop_sync() {
+    stop_flag_ = true;
+    logger_->warn("Stop requested — finishing active cloud call...");
+}
+
+} // namespace wvs

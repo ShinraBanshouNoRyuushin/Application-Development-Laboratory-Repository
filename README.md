@@ -1,10 +1,10 @@
-# WhatsApp Vault Studio v3.0.0 (Native Google Drive Cloud Vault)
+# WhatsApp Vault Studio v3.0.0 (Native C++23 + Qt 6)
 
-Native Windows desktop application for organizing WhatsApp media and databases directly inside Google Drive (cloud-to-cloud server-side copy/move with zero media download bandwidth) while maintaining a fast, anti-corruption local SQLite index.
+Native **C++23** Windows desktop application (`-std=c++23`, Qt 6 Widgets, OpenSSL 3, SQLite3, zlib, WinHTTP, Winsock2) for organizing WhatsApp media and databases directly inside Google Drive (cloud-to-cloud server-side copy/move with zero media download bandwidth) while maintaining a fast, anti-corruption local SQLite index.
 
-## Highlights
-- **Zero FTP / Zero `G:\` rclone mount:** Connects directly to Google Drive API v3 using OAuth 2.0 PKCE (`gdrive_client.py`).
-- **Cloud-to-Cloud Server-Side Organization:** Downloads only `msgstore.db.crypt15` and `wa.db.crypt15` locally for 64-digit key decryption; copies/moves media directly on Google Drive servers (`vault_engine.py`).
-- **Zero-Duplicate Adoption & Non-Destructive DB Archive:** Adopts existing Drive Vault files by MD5 and preserves older WhatsApp databases in `_Database_Archive/`.
-- **Corporate Anti-Corruption Local SQLite (`db_guard.py`):** WAL + `synchronous=FULL` + CRC32-verified append-only JSONL transaction log + rolling SHA-256 online snapshots + automatic zero-data-loss self-healing + offsite backup to `_Vault_State_Backup/`.
-- **Polished PySide6 Dark GUI (`whatsapp_vault_gui.py`):** 4 tabs (`Dashboard & Sync`, `Vault Explorer`, `Contacts & LID Mapper`, `Settings & Google Drive`), live ETA, sortable Explorer with right-click column header checkboxes, custom scrollbars, UAC admin option, and dual Window + System Tray icon.
+## Architecture (100% Native C++23 — Zero Python / Zero FTP / Zero rclone)
+- `src/gdrive_client.hpp/.cpp`: Native WinHTTP + Winsock2 + OpenSSL 3 Google Drive API v3 & OAuth 2.0 PKCE (S256) loopback client.
+- `src/crypt15_decrypt.hpp/.cpp`: Native OpenSSL 3 HMAC-SHA256 + AES-256-GCM + protobuf header + zlib `.crypt15` decryptor.
+- `src/db_guard.hpp/.cpp`: Corporate-grade anti-corruption SQLite3 engine (WAL + `synchronous=FULL` + CRC32-verified JSONL transaction log + rolling SHA-256 online snapshots + 4-tier zero-data-loss self-healing).
+- `src/vault_engine.hpp/.cpp`: Multi-threaded (`std::jthread`) cloud-to-cloud sync, zero-duplicate Drive adoption, non-destructive `_Database_Archive/`, server-side refiling, and offsite `_Vault_State_Backup/`.
+- `src/main_window.hpp/.cpp` + `src/main.cpp`: Full dark-slate + emerald-green Qt 6 Widgets UI with custom scrollbars, dual Window + System Tray icon, UAC Admin toggle, live ETA, sortable Explorer with right-click column header checkboxes (all 14 WhatsApp DB columns), and `DriveFolderPickerDialog`.

@@ -1,4 +1,4 @@
-name: "WhatsApp Vault Studio v3.0.0 — Win64 Build & Self-Test"
+name: "WhatsApp Vault Studio v3.0.0 (C++23) — Win64 Build & LBBDSA"
 
 on:
   push:
@@ -10,88 +10,97 @@ permissions:
   contents: read
 
 concurrency:
-  group: whatsapp-vault-studio-${{ github.ref }}
+  group: whatsapp-vault-studio-cpp23-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-win64:
-    name: "Build & Verify WhatsAppVaultStudio.exe (Win64)"
+  build-cpp23-win64:
+    name: "Build & Verify WhatsAppVaultStudio (C++23 Qt6 Win64)"
     runs-on: windows-latest
     steps:
       - name: Checkout whatsapp-vault-studio
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
+      - name: Install MSYS2 UCRT64 C++23 + Qt6 + OpenSSL3 + SQLite3 Toolchain
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install PySide6 wa-crypt-tools pyinstaller
+          $msys = "C:\msys64\usr\bin\bash.exe"
+          & $msys -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-sqlite3 mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-nlohmann-json"
+          if ($LASTEXITCODE -ne 0) { throw "MSYS2 pacman install failed" }
 
-      - name: Syntax & Icon Check
+      - name: Configure & Compile C++23 (CMake + Ninja + UCRT64 GCC)
         shell: pwsh
         run: |
-          python -m py_compile app_src/trace_logger.py app_src/db_guard.py app_src/gdrive_client.py app_src/vault_engine.py app_src/whatsapp_vault_gui.py
-          if (-not (Test-Path "app_src/app_icon.ico")) {
-            python app_src/gen_icon.py
-          }
-          Write-Host "PY_COMPILE_OK"
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          g++ --version
+          cmake -S . -B build_cpp23 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+          cmake --build build_cpp23 --parallel
+          if ($LASTEXITCODE -ne 0) { throw "C++23 build failed" }
 
-      - name: Build WhatsAppVaultStudio.exe (PyInstaller OneFile)
+      - name: Bundle Portable Win64 Package (windeployqt6 + UCRT64 DLLs)
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --onefile --windowed `
-            --name WhatsAppVaultStudio `
-            --icon app_src/app_icon.ico `
-            --add-data "app_src/app_icon.ico;." `
-            --paths app_src `
-            --distpath dist_v300 `
-            --workpath build_v300 `
-            app_src/whatsapp_vault_gui.py
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          $dist = "dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item "build_cpp23/WhatsAppVaultStudio.exe" "$dist/WhatsAppVaultStudio.exe" -Force
+          windeployqt6 --release --no-translations --no-opengl-sw --no-system-d3d-compiler "$dist/WhatsAppVaultStudio.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt6 failed" }
 
-      - name: Run Offscreen Self-Test & Visual Capture
+          # Copy every transitive UCRT64 DLL required by the executable and Qt plugins
+          $msys = "C:\msys64\usr\bin\bash.exe"
+          & $msys -lc "export PATH=/ucrt64/bin:\$PATH; ldd dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64/WhatsAppVaultStudio.exe dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64/platforms/*.dll 2>/dev/null | grep -i '/ucrt64/bin/' | awk '{print \$3}' | sort -u | xargs -r -I{} cp -u '{}' dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64/"
+          if ($LASTEXITCODE -ne 0) { throw "DLL bundling failed" }
+
+      - name: Run Clean-Room Offscreen Self-Test & 4-Tab Visual Capture
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          $exe = Resolve-Path "dist_v300/WhatsAppVaultStudio.exe"
-          $log = Join-Path (Get-Location) "dist_v300/self_test_v300.log"
-          $shot = Join-Path (Get-Location) "dist_v300/lbbdsa_v300_dashboard.png"
-          $p = Start-Process -FilePath $exe -ArgumentList "--self-test `"$log`" --screenshot `"$shot`"" -Wait -PassThru -NoNewWindow
+          # Run with clean PATH (no MSYS2 in PATH) to prove 100% standalone portability!
+          $exe = Resolve-Path "dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64/WhatsAppVaultStudio.exe"
+          $log = Join-Path (Get-Location) "dist_cpp23/self_test_cpp23.log"
+          $shots = Join-Path (Get-Location) "dist_cpp23/screenshots"
+          $p = Start-Process -FilePath $exe -ArgumentList "--self-test `"$log`" --screenshot-dir `"$shots`"" -Wait -PassThru -NoNewWindow
           Get-Content $log -ErrorAction SilentlyContinue
-          if ($p.ExitCode -ne 0) {
-            throw "Self-test failed with exit code $($p.ExitCode)"
-          }
+          if ($p.ExitCode -ne 0) { throw "C++23 self-test failed with exit code $($p.ExitCode)" }
           Get-Process -Name "WhatsAppVaultStudio" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-      - name: Compute SHA256SUMS.txt & Step Summary
+      - name: Package Portable ZIP, Compute SHA256SUMS.txt & Step Summary
         shell: pwsh
         run: |
-          $exe = Get-Item "dist_v300/WhatsAppVaultStudio.exe"
-          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
-          "$hash  WhatsAppVaultStudio.exe" | Out-File -FilePath "dist_v300/SHA256SUMS.txt" -Encoding ascii
-          Write-Host "BYTES=$($exe.Length)"
-          Write-Host "SHA256=$hash"
+          $distDir = "dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64"
+          $zipPath = "dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64.zip"
+          Compress-Archive -Path "$distDir/*" -DestinationPath $zipPath -Force
+          $exeItem = Get-Item "$distDir/WhatsAppVaultStudio.exe"
+          $zipItem = Get-Item $zipPath
+          $exeHash = (Get-FileHash $exeItem.FullName -Algorithm SHA256).Hash
+          $zipHash = (Get-FileHash $zipItem.FullName -Algorithm SHA256).Hash
+          @(
+            "$exeHash  WhatsAppVaultStudio.exe"
+            "$zipHash  WhatsAppVaultStudio_v3.0.0_Cpp23_Win64.zip"
+          ) | Out-File -FilePath "dist_cpp23/SHA256SUMS.txt" -Encoding ascii
+          Write-Host "EXE_BYTES=$($exeItem.Length)"
+          Write-Host "EXE_SHA256=$exeHash"
+          Write-Host "ZIP_BYTES=$($zipItem.Length)"
+          Write-Host "ZIP_SHA256=$zipHash"
           @"
-          ## WhatsApp Vault Studio v3.0.0 — Win64 Build Summary
-          - **Executable:** \`WhatsAppVaultStudio.exe\`
-          - **Size:** \`$($exe.Length)\` bytes
-          - **SHA-256:** \`$hash\`
-          - **Self-Test:** \`PASS\` (exit code 0)
+          ## WhatsApp Vault Studio v3.0.0 (C++23) — Win64 Build & LBBDSA Summary
+          - **Language / Standard:** Native C++23 (`-std=c++23`, UCRT64 GCC + Qt 6 Widgets + OpenSSL 3 + SQLite3 + WinHTTP)
+          - **Executable (`WhatsAppVaultStudio.exe`):** \`$($exeItem.Length)\` bytes | SHA-256: \`$exeHash\`
+          - **Portable Package (`.zip`):** \`$($zipItem.Length)\` bytes | SHA-256: \`$zipHash\`
+          - **Self-Test & 4-Tab Visual Capture:** \`PASS\` (exit code 0, standalone PATH verified)
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Upload Verified Binary & Proof Artifact
+      - name: Upload Verified C++23 Package & LBBDSA Screenshots
         uses: actions/upload-artifact@v7
         with:
-          name: WhatsAppVaultStudio_v3.0.0_Win64
+          name: WhatsAppVaultStudio_v3.0.0_Cpp23_Win64
           path: |
-            dist_v300/WhatsAppVaultStudio.exe
-            dist_v300/SHA256SUMS.txt
-            dist_v300/self_test_v300.log
-            dist_v300/lbbdsa_v300_dashboard.png
+            dist_cpp23/WhatsAppVaultStudio_v3.0.0_Cpp23_Win64.zip
+            dist_cpp23/SHA256SUMS.txt
+            dist_cpp23/self_test_cpp23.log
+            dist_cpp23/screenshots/*.png
           if-no-files-found: error
           retention-days: 30
