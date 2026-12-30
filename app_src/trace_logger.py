@@ -70,3 +70,13 @@ class TraceLogger:
 
     def error(self, msg: str) -> None:
         self.log("ERROR", msg)
+
+    def close(self) -> None:
+        with self._lock:
+            for h in list(self._logger.handlers):
+                try:
+                    h.flush()
+                    h.close()
+                except Exception:
+                    pass
+                self._logger.removeHandler(h)

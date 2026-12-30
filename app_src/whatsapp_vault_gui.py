@@ -1302,6 +1302,11 @@ class MainWindow(QMainWindow):
         self.recat_worker.failed.connect(lambda e: (self.btn_refile.setEnabled(True), self.logger.error(e)))
         self.recat_worker.start()
 
+    def closeEvent(self, event) -> None:
+        self.stop_event.set()
+        self.logger.close()
+        super().closeEvent(event)
+
     def _stop_sync(self) -> None:
         self.stop_event.set()
         self.logger.warn("Stop requested — finishing active cloud call...")
@@ -1368,6 +1373,7 @@ def run_self_test(log_path: str, screenshot_path: str = "") -> int:
                 win.grab().save(screenshot_path)
                 lines.append(f"SCREENSHOT_SAVED: {screenshot_path}")
             win.close()
+            win.logger.close()
 
         lines.append(f"APP_VERSION: {APP_VERSION}")
         lines.append(f"TABS: {tab_names}")
