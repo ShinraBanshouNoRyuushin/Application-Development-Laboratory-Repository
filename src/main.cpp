@@ -156,7 +156,30 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
             std::filesystem::file_size(win.session_log_path(), ec) == 0) {
             throw std::runtime_error("Separate session log file check failed");
         }
-        lines.push_back("V321_CHECKS_OK: separate_log_file=true log_level_chooser=5 draggable_columns=true local_only_vault=true");
+        // 2c. v3.2.2 .jpeg <-> .jpg stem & file_size/timestamp fallback self-test
+        {
+            wvs::MediaMatchBundle b;
+            wvs::MediaIndexEntry e1;
+            e1.chat_id = "123@g.us";
+            e1.chat_name = "B2 NEW UNOFFICIAL FOR 5TH SEM";
+            e1.timestamp_ms = 1780341743000LL;
+            e1.file_size = 1550000;
+            b.by_name["img-20260601-wa0016.jpg"] = e1;
+            b.by_stem["img-20260601-wa0016"] = e1;
+            b.by_size[1550000].push_back(e1);
+            b.max_msgstore_ts_ms = 1798502400000LL;
+
+            std::string mode;
+            const auto* hit1 = wvs::lookup_media_entry(b, "IMG-20260601-WA0016.jpeg", 1550000, 1780341743000LL, &mode);
+            if (!hit1 || mode != "stem_ext" || hit1->chat_name != "B2 NEW UNOFFICIAL FOR 5TH SEM") {
+                throw std::runtime_error("v3.2.2 stem_ext .jpeg->.jpg fallback check failed");
+            }
+            const auto* hit2 = wvs::lookup_media_entry(b, "RENAMED_PHOTO.jpeg", 1550000, 1780341745000LL, &mode);
+            if (!hit2 || mode != "size_ts" || hit2->chat_name != "B2 NEW UNOFFICIAL FOR 5TH SEM") {
+                throw std::runtime_error("v3.2.2 size_ts fallback check failed");
+            }
+        }
+        lines.push_back("V322_CHECKS_OK: stem_ext_fallback=true size_ts_fallback=true separate_log_file=true draggable_columns=true");
         win.show();
         app.processEvents();
 

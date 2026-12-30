@@ -34,7 +34,7 @@ constexpr const char* kFolderMime = "application/vnd.google-apps.folder";
 constexpr const wchar_t* kOAuthAuthHost = L"accounts.google.com";
 constexpr const wchar_t* kOAuthTokenHost = L"oauth2.googleapis.com";
 constexpr const wchar_t* kApiHost = L"www.googleapis.com";
-constexpr const wchar_t* kUserAgent = L"WhatsAppVaultStudio/3.2.1 (Cpp23; GoogleDriveAPIv3)";
+constexpr const wchar_t* kUserAgent = L"WhatsAppVaultStudio/3.2.2 (Cpp23; GoogleDriveAPIv3)";
 
 std::string trim_copy(const std::string& s) {
     const auto b = s.find_first_not_of(" \t\r\n");
@@ -396,7 +396,7 @@ nlohmann::json GDriveClient::authorize_interactive(int timeout_sec) {
     const std::string html =
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
         "<html><body style='font-family:Segoe UI,sans-serif;background:#0f172a;color:#e2e8f0;padding:40px;text-align:center;'>"
-        "<h2 style='color:#10b981;'>WhatsApp Vault Studio v3.2.1 (C++23)</h2>"
+        "<h2 style='color:#10b981;'>WhatsApp Vault Studio v3.2.2 (C++23)</h2>"
         "<p>Authorization received. You can close this browser tab and return to the application.</p>"
         "</body></html>";
     if (cli != INVALID_SOCKET) {

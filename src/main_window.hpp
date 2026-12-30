@@ -35,7 +35,7 @@
 namespace wvs {
 
 inline constexpr const char* kAppName = "WhatsApp Vault Studio";
-inline constexpr const char* kAppVersion = "3.2.1-cpp23";
+inline constexpr const char* kAppVersion = "3.2.2-cpp23";
 
 const char* dark_stylesheet();
 QString format_bytes_q(std::int64_t bytes);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -199,42 +200,67 @@ void merge_wa_contacts_into(const std::filesystem::path& wa_db_path,
     }
 }
 
-// Re-resolve pending rows purely inside local ProtectedDatabase (zero Drive mutations)
+std::string classify_unmatched_bucket(std::int64_t file_ts_ms, std::int64_t max_msgstore_ts_ms) {
+    constexpr std::int64_t kOneDayMs = 86400000LL;
+    if (max_msgstore_ts_ms > 0 && file_ts_ms > 0 && file_ts_ms < (max_msgstore_ts_ms - kOneDayMs)) {
+        return "_Orphaned_Deleted_Message";
+    }
+    return "_Pending_Next_Backup";
+}
+
+// Re-resolve pending & orphaned rows purely inside local ProtectedDatabase (zero Drive mutations)
 int reresolve_db_rows_locally(ProtectedDatabase& db,
-                              const std::map<std::string, MediaIndexEntry>& media_index,
+                              const MediaMatchBundle& bundle,
                               TraceLogger* logger,
                               const std::atomic<bool>* stop_flag) {
     const auto rows = db.query_pending_drive_files();
     std::vector<SyncedFileRow> updated_batch;
+    int resolved_matched = 0;
+    int reclassified_orphaned = 0;
     for (auto r : rows) {
         if (stop_flag && stop_flag->load()) break;
-        const auto it = media_index.find(to_lower(r.file_name));
-        if (it == media_index.end() || it->second.chat_name.empty()) continue;
-        const std::string new_chat = sanitize_folder_name(it->second.chat_name);
-        if (new_chat == "_Pending_Next_Backup") continue;
-        r.chat_id = it->second.chat_id;
-        r.chat_name = new_chat;
-        if (!it->second.month.empty()) r.month = it->second.month;
-        if (!it->second.date_time.empty()) r.date_time = it->second.date_time;
-        if (it->second.timestamp_ms) r.timestamp_ms = it->second.timestamp_ms;
-        if (!it->second.direction.empty()) r.direction = it->second.direction;
-        if (!it->second.sender_jid.empty()) r.sender_jid = it->second.sender_jid;
-        if (!it->second.mime_type.empty()) r.mime_type = it->second.mime_type;
-        if (!it->second.caption.empty()) r.caption = it->second.caption;
-        if (!it->second.media_hash.empty()) r.media_hash = it->second.media_hash;
-        if (!it->second.message_id.empty()) r.message_id = it->second.message_id;
-        if (it->second.duration_sec) r.duration_sec = it->second.duration_sec;
-        if (it->second.width) r.width = it->second.width;
-        if (it->second.height) r.height = it->second.height;
-        updated_batch.push_back(std::move(r));
+        std::string match_mode;
+        const MediaIndexEntry* hit = lookup_media_entry(bundle, r.file_name, r.size_bytes, r.timestamp_ms, &match_mode);
+        if (hit && !hit->chat_name.empty()) {
+            const std::string new_chat = sanitize_folder_name(hit->chat_name);
+            if (new_chat == "_Pending_Next_Backup" || new_chat == "_Orphaned_Deleted_Message") continue;
+            r.chat_id = hit->chat_id;
+            r.chat_name = new_chat;
+            if (!hit->month.empty()) r.month = hit->month;
+            if (!hit->date_time.empty()) r.date_time = hit->date_time;
+            if (hit->timestamp_ms) r.timestamp_ms = hit->timestamp_ms;
+            if (!hit->direction.empty()) r.direction = hit->direction;
+            if (!hit->sender_jid.empty()) r.sender_jid = hit->sender_jid;
+            if (!hit->mime_type.empty()) r.mime_type = hit->mime_type;
+            if (!hit->caption.empty()) r.caption = hit->caption;
+            if (!hit->media_hash.empty()) r.media_hash = hit->media_hash;
+            if (!hit->message_id.empty()) r.message_id = hit->message_id;
+            if (hit->duration_sec) r.duration_sec = hit->duration_sec;
+            if (hit->width) r.width = hit->width;
+            if (hit->height) r.height = hit->height;
+            if (logger) {
+                logger->trace("Re-resolved file=" + r.file_name + " chat=" + new_chat + " via=" + match_mode);
+            }
+            updated_batch.push_back(std::move(r));
+            ++resolved_matched;
+        } else {
+            const std::string bucket = classify_unmatched_bucket(r.timestamp_ms, bundle.max_msgstore_ts_ms);
+            if (r.chat_name != bucket) {
+                r.chat_name = bucket;
+                updated_batch.push_back(std::move(r));
+                ++reclassified_orphaned;
+            }
+        }
     }
     if (!updated_batch.empty()) {
         db.upsert_synced_files_batch(updated_batch);
         if (logger) {
-            logger->success("Resolved metadata locally for " + std::to_string(updated_batch.size()) + " previously pending entries.");
+            logger->success("Local re-resolve updated " + std::to_string(updated_batch.size()) +
+                            " entries (" + std::to_string(resolved_matched) + " matched to chats, " +
+                            std::to_string(reclassified_orphaned) + " reclassified as orphaned/pending).");
         }
     }
-    return static_cast<int>(updated_batch.size());
+    return resolved_matched;
 }
 
 bool is_whatsapp_internal_junk(const DriveFileMeta& f) {
@@ -434,10 +460,96 @@ std::map<std::string, std::string> load_wa_contacts_map(const std::filesystem::p
     return contacts;
 }
 
-void merge_msgstore_media_index(
+static std::string image_stem_key(const std::string& file_name) {
+    const std::string low = to_lower(file_name);
+    const auto dot = low.rfind('.');
+    if (dot == std::string::npos || dot == 0) return {};
+    const std::string ext = low.substr(dot);
+    if (ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".png" || ext == ".heic") {
+        return low.substr(0, dot);
+    }
+    return {};
+}
+
+const MediaIndexEntry* lookup_media_entry(const MediaMatchBundle& bundle,
+                                          const std::string& file_name,
+                                          std::int64_t size_bytes,
+                                          std::int64_t file_ts_ms,
+                                          std::string* match_mode_out) {
+    const std::string low = to_lower(file_name);
+    // Tier 1: exact lowercase filename match
+    if (const auto it = bundle.by_name.find(low); it != bundle.by_name.end()) {
+        if (match_mode_out) *match_mode_out = "exact";
+        return &it->second;
+    }
+
+    // Tier 2: .jpeg <-> .jpg / normalized image stem fallback
+    if (low.ends_with(".jpeg")) {
+        const std::string swapped = low.substr(0, low.size() - 5) + ".jpg";
+        if (const auto it = bundle.by_name.find(swapped); it != bundle.by_name.end()) {
+            if (match_mode_out) *match_mode_out = "stem_ext";
+            return &it->second;
+        }
+    } else if (low.ends_with(".jpg")) {
+        const std::string swapped = low.substr(0, low.size() - 4) + ".jpeg";
+        if (const auto it = bundle.by_name.find(swapped); it != bundle.by_name.end()) {
+            if (match_mode_out) *match_mode_out = "stem_ext";
+            return &it->second;
+        }
+    }
+    const std::string stem = image_stem_key(low);
+    if (!stem.empty()) {
+        if (const auto it = bundle.by_stem.find(stem); it != bundle.by_stem.end()) {
+            if (match_mode_out) *match_mode_out = "stem_ext";
+            return &it->second;
+        }
+    }
+
+    // Tier 3: exact file_size + timestamp proximity fallback (handles NULL/renamed file_path in msgstore)
+    if (size_bytes > 0) {
+        if (const auto sit = bundle.by_size.find(size_bytes); sit != bundle.by_size.end() && !sit->second.empty()) {
+            constexpr std::int64_t kMaxDeltaMs = 7LL * 86400000LL; // +/- 7 days
+            const MediaIndexEntry* best_ts = nullptr;
+            std::int64_t best_delta = kMaxDeltaMs + 1;
+            std::string unique_chat;
+            bool chat_unique = true;
+            const MediaIndexEntry* unique_entry = nullptr;
+
+            for (const auto& cand : sit->second) {
+                if (cand.chat_name.empty() || cand.chat_name == "_Pending_Next_Backup") continue;
+                if (unique_chat.empty()) {
+                    unique_chat = cand.chat_name;
+                    unique_entry = &cand;
+                } else if (unique_chat != cand.chat_name) {
+                    chat_unique = false;
+                }
+                if (file_ts_ms > 0 && cand.timestamp_ms > 0) {
+                    const std::int64_t delta = std::llabs(cand.timestamp_ms - file_ts_ms);
+                    if (delta < best_delta) {
+                        best_delta = delta;
+                        best_ts = &cand;
+                    }
+                }
+            }
+            if (best_ts && best_delta <= kMaxDeltaMs) {
+                if (match_mode_out) *match_mode_out = "size_ts";
+                return best_ts;
+            }
+            if (chat_unique && unique_entry && size_bytes >= 10240) {
+                if (match_mode_out) *match_mode_out = "size_unique";
+                return unique_entry;
+            }
+        }
+    }
+
+    if (match_mode_out) *match_mode_out = "none";
+    return nullptr;
+}
+
+void merge_msgstore_media_index_bundle(
     const std::filesystem::path& msgstore_path,
     const std::map<std::string, std::string>& contacts_map,
-    std::map<std::string, MediaIndexEntry>& idx,
+    MediaMatchBundle& bundle,
     TraceLogger* logger) {
     std::error_code ec;
     if (msgstore_path.empty() || !std::filesystem::exists(msgstore_path, ec)) return;
@@ -500,9 +612,21 @@ void merge_msgstore_media_index(
         sqlite3_finalize(st);
     }
 
+    // 2b. Track newest message timestamp in this msgstore DB for orphaned-vs-pending separation
+    const auto m_cols = get_table_columns(conn, "message");
+    if (m_cols.contains("timestamp")) {
+        if (sqlite3_prepare_v2(conn, "SELECT MAX(timestamp) FROM message;", -1, &st, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                std::int64_t mx = sqlite3_column_int64(st, 0);
+                if (mx > 0 && mx < 100000000000LL) mx *= 1000LL;
+                if (mx > bundle.max_msgstore_ts_ms) bundle.max_msgstore_ts_ms = mx;
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
     // 3. Dynamically inspect message_media + message columns (handles ALL WhatsApp schema versions!)
     const auto mm_cols = get_table_columns(conn, "message_media");
-    const auto m_cols = get_table_columns(conn, "message");
     int extracted = 0;
 
     if (!mm_cols.empty() && !m_cols.empty() && mm_cols.contains("message_row_id")) {
@@ -514,6 +638,7 @@ void merge_msgstore_media_index(
         const std::string dur_expr = mm_cols.contains("media_duration") ? "mm.media_duration" : "0";
         const std::string w_expr = mm_cols.contains("width") ? "mm.width" : "0";
         const std::string h_expr = mm_cols.contains("height") ? "mm.height" : "0";
+        const std::string size_expr = mm_cols.contains("file_size") ? "mm.file_size" : "0";
         const std::string cap_expr = mm_cols.contains("media_caption") ? "mm.media_caption"
                                    : (m_cols.contains("text_data") ? "m.text_data" : "''");
         const std::string chat_expr = m_cols.contains("chat_row_id") ? "m.chat_row_id" : "0";
@@ -525,10 +650,11 @@ void merge_msgstore_media_index(
         const std::string sql =
             "SELECT " + fp_expr + ", " + fn_expr + ", " + mime_expr + ", " + hash_expr + ", " +
             dur_expr + ", " + w_expr + ", " + h_expr + ", " + cap_expr + ", " +
-            chat_expr + ", " + from_expr + ", " + ts_expr + ", " + key_expr + ", " + sender_expr + " "
+            chat_expr + ", " + from_expr + ", " + ts_expr + ", " + key_expr + ", " + sender_expr + ", " + size_expr + " "
             "FROM message_media mm JOIN message m ON mm.message_row_id = m._id "
             "WHERE (" + fp_expr + " IS NOT NULL AND " + fp_expr + " != '') "
-            "   OR (" + fn_expr + " IS NOT NULL AND " + fn_expr + " != '');";
+            "   OR (" + fn_expr + " IS NOT NULL AND " + fn_expr + " != '') "
+            "   OR (" + size_expr + " > 0);";
 
         if (sqlite3_prepare_v2(conn, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
             while (sqlite3_step(st) == SQLITE_ROW) {
@@ -536,7 +662,8 @@ void merge_msgstore_media_index(
                 std::string fn_alt = col_text(st, 1);
                 std::replace(fp.begin(), fp.end(), '\\', '/');
                 const std::string fname = !fp.empty() ? std::filesystem::path(fp).filename().string() : fn_alt;
-                if (fname.empty() && fn_alt.empty()) continue;
+                const std::int64_t fsize = sqlite3_column_int64(st, 13);
+                if (fname.empty() && fn_alt.empty() && fsize <= 0) continue;
 
                 const auto chat_row = sqlite3_column_int64(st, 8);
                 const auto [chat_id, chat_name] = chat_info.contains(chat_row)
@@ -545,6 +672,7 @@ void merge_msgstore_media_index(
                 const auto sender_row = sqlite3_column_int64(st, 12);
                 const std::int64_t ts_raw = sqlite3_column_int64(st, 10);
                 auto [month, dt_str, ts_ms] = extract_month_and_datetime(fname.empty() ? fn_alt : fname, "", ts_raw);
+                if (ts_ms > bundle.max_msgstore_ts_ms) bundle.max_msgstore_ts_ms = ts_ms;
 
                 MediaIndexEntry e;
                 e.chat_id = chat_id;
@@ -561,9 +689,23 @@ void merge_msgstore_media_index(
                 e.duration_sec = sqlite3_column_int64(st, 4);
                 e.width = sqlite3_column_int64(st, 5);
                 e.height = sqlite3_column_int64(st, 6);
+                e.file_size = fsize;
 
-                if (!fname.empty()) idx[to_lower(fname)] = e;
-                if (!fn_alt.empty() && to_lower(fn_alt) != to_lower(fname)) idx[to_lower(fn_alt)] = e;
+                if (!fname.empty()) {
+                    const std::string low = to_lower(fname);
+                    bundle.by_name[low] = e;
+                    const std::string stem = image_stem_key(low);
+                    if (!stem.empty()) bundle.by_stem[stem] = e;
+                }
+                if (!fn_alt.empty() && to_lower(fn_alt) != to_lower(fname)) {
+                    const std::string low_alt = to_lower(fn_alt);
+                    bundle.by_name[low_alt] = e;
+                    const std::string stem_alt = image_stem_key(low_alt);
+                    if (!stem_alt.empty()) bundle.by_stem[stem_alt] = e;
+                }
+                if (fsize > 0 && !chat_name.empty() && chat_name != "_Pending_Next_Backup") {
+                    bundle.by_size[fsize].push_back(e);
+                }
                 ++extracted;
             }
             sqlite3_finalize(st);
@@ -578,6 +720,17 @@ void merge_msgstore_media_index(
     if (logger) {
         logger->debug("Extracted " + std::to_string(extracted) + " media metadata records from " + msgstore_path.filename().string());
     }
+}
+
+void merge_msgstore_media_index(
+    const std::filesystem::path& msgstore_path,
+    const std::map<std::string, std::string>& contacts_map,
+    std::map<std::string, MediaIndexEntry>& idx,
+    TraceLogger* logger) {
+    MediaMatchBundle bundle;
+    bundle.by_name = std::move(idx);
+    merge_msgstore_media_index_bundle(msgstore_path, contacts_map, bundle, logger);
+    idx = std::move(bundle.by_name);
 }
 
 IndexSummary index_google_drive_master(
@@ -689,16 +842,17 @@ IndexSummary index_google_drive_master(
     }
 
     // 3. Perpetual media metadata accumulation across ALL persisted msgstore*.db.crypt15 files (oldest -> newest)
-    std::map<std::string, MediaIndexEntry> media_index;
+    MediaMatchBundle media_bundle;
     if (cfg.value("sync_databases", true)) {
         for (const auto& dbf : msgstore_dbs) {
             if (stop_flag && stop_flag->load()) break;
             const auto dec = ensure_decrypted_db(dbf);
-            if (!dec.empty()) merge_msgstore_media_index(dec, contacts_map, media_index, logger);
+            if (!dec.empty()) merge_msgstore_media_index_bundle(dec, contacts_map, media_bundle, logger);
         }
         if (logger) {
-            logger->info("Perpetual metadata index loaded " + std::to_string(media_index.size()) +
-                         " media records across " + std::to_string(msgstore_dbs.size()) + " msgstore database(s).");
+            logger->info("Perpetual metadata index loaded " + std::to_string(media_bundle.by_name.size()) +
+                         " named + " + std::to_string(media_bundle.by_size.size()) +
+                         " size-indexed media keys across " + std::to_string(msgstore_dbs.size()) + " msgstore database(s).");
         }
     }
 
@@ -730,7 +884,11 @@ IndexSummary index_google_drive_master(
     int unchanged = 0;
     int errors = 0;
     int matched_count = 0;
+    int matched_exact = 0;
+    int matched_stem = 0;
+    int matched_size = 0;
     int pending_count = 0;
+    int orphaned_count = 0;
     std::vector<SyncedFileRow> batch;
     batch.reserve(256);
 
@@ -745,51 +903,64 @@ IndexSummary index_google_drive_master(
         if (stop_flag && stop_flag->load()) break;
         const auto& f = candidates[static_cast<size_t>(i)];
         try {
-            const auto mit = media_index.find(to_lower(f.name));
-            const bool has_m = (mit != media_index.end());
-            if (has_m) ++matched_count;
-            else ++pending_count;
+            auto [fallback_month, fallback_dt, fallback_ts] = extract_month_and_datetime(f.name, f.modified_time, 0);
+            std::string match_mode;
+            const MediaIndexEntry* hit = lookup_media_entry(media_bundle, f.name, f.size_bytes, fallback_ts, &match_mode);
+            const bool has_m = (hit != nullptr);
 
             const bool already_indexed = known_remote_md5s.contains(f.id) &&
                                          (f.md5_checksum.empty() || known_remote_md5s[f.id] == f.md5_checksum);
 
-            const std::string chat_name = sanitize_folder_name(has_m ? mit->second.chat_name : "_Pending_Next_Backup");
+            std::string chat_name;
+            if (has_m) {
+                ++matched_count;
+                if (match_mode == "exact") ++matched_exact;
+                else if (match_mode == "stem_ext") ++matched_stem;
+                else ++matched_size;
+                chat_name = sanitize_folder_name(hit->chat_name);
+            } else {
+                chat_name = classify_unmatched_bucket(fallback_ts, media_bundle.max_msgstore_ts_ms);
+                if (chat_name == "_Orphaned_Deleted_Message") ++orphaned_count;
+                else ++pending_count;
+            }
+
             const std::string cat = detect_category(f.rel_path, f.name);
-            std::string month = has_m ? mit->second.month : "";
-            std::string dt_str = has_m ? mit->second.date_time : "";
-            std::int64_t ts_ms = has_m ? mit->second.timestamp_ms : 0;
+            std::string month = has_m ? hit->month : fallback_month;
+            std::string dt_str = has_m ? hit->date_time : fallback_dt;
+            std::int64_t ts_ms = has_m ? hit->timestamp_ms : fallback_ts;
             if (month.empty() || dt_str.empty() || ts_ms <= 0) {
-                auto [m2, d2, t2] = extract_month_and_datetime(f.name, f.modified_time, ts_ms);
-                month = m2;
-                dt_str = d2;
-                ts_ms = t2;
+                month = fallback_month;
+                dt_str = fallback_dt;
+                ts_ms = fallback_ts;
             }
 
             if (logger) {
+                const std::string mlabel = has_m ? ("yes(" + match_mode + ")")
+                                                 : (chat_name == "_Orphaned_Deleted_Message" ? "no(orphaned)" : "no(pending)");
                 logger->trace("Index file=" + f.name + " chat=" + chat_name + " dt=" + dt_str +
-                              " matched=" + std::string(has_m ? "yes" : "no(pending)"));
+                              " matched=" + mlabel);
             }
 
             SyncedFileRow row;
             row.file_key = "drive:" + f.id;
             row.rel_path = f.rel_path;
             row.file_name = f.name;
-            row.chat_id = has_m ? mit->second.chat_id : "";
+            row.chat_id = has_m ? hit->chat_id : "";
             row.chat_name = chat_name;
             row.category = cat;
             row.month = month;
             row.timestamp_ms = ts_ms;
             row.date_time = dt_str;
             row.size_bytes = f.size_bytes;
-            row.direction = has_m ? mit->second.direction : (to_lower(f.rel_path).find("/sent/") != std::string::npos ? "Sent" : "Received");
-            row.sender_jid = has_m ? mit->second.sender_jid : "";
-            row.mime_type = (has_m && !mit->second.mime_type.empty()) ? mit->second.mime_type : f.mime_type;
-            row.caption = has_m ? mit->second.caption : "";
-            row.media_hash = has_m ? mit->second.media_hash : "";
-            row.message_id = has_m ? mit->second.message_id : "";
-            row.duration_sec = has_m ? mit->second.duration_sec : 0;
-            row.width = has_m ? mit->second.width : 0;
-            row.height = has_m ? mit->second.height : 0;
+            row.direction = has_m ? hit->direction : (to_lower(f.rel_path).find("/sent/") != std::string::npos ? "Sent" : "Received");
+            row.sender_jid = has_m ? hit->sender_jid : "";
+            row.mime_type = (has_m && !hit->mime_type.empty()) ? hit->mime_type : f.mime_type;
+            row.caption = has_m ? hit->caption : "";
+            row.media_hash = has_m ? hit->media_hash : "";
+            row.message_id = has_m ? hit->message_id : "";
+            row.duration_sec = has_m ? hit->duration_sec : 0;
+            row.width = has_m ? hit->width : 0;
+            row.height = has_m ? hit->height : 0;
             row.drive_file_id = f.id;
             row.drive_md5 = f.md5_checksum;
             row.drive_web_link = !f.web_view_link.empty() ? f.web_view_link : drive_file_web_url(f.id);
@@ -830,12 +1001,16 @@ IndexSummary index_google_drive_master(
     }
 
     if (cfg.value("auto_refile_pending", true) && !(stop_flag && stop_flag->load())) {
-        reresolve_db_rows_locally(db, media_index, logger, stop_flag);
+        reresolve_db_rows_locally(db, media_bundle, logger, stop_flag);
     }
 
     if (logger) {
         logger->debug("Match summary: matched_in_msgstore=" + std::to_string(matched_count) +
-                      ", pending_next_backup=" + std::to_string(pending_count));
+                      " (exact=" + std::to_string(matched_exact) +
+                      ", stem_ext=" + std::to_string(matched_stem) +
+                      ", size_ts=" + std::to_string(matched_size) + ")" +
+                      ", pending_next_backup=" + std::to_string(pending_count) +
+                      ", orphaned_deleted_msg=" + std::to_string(orphaned_count));
     }
 
     db.set_meta("last_master_index", utc_now_str());
@@ -876,9 +1051,9 @@ int reresolve_pending_metadata(const nlohmann::json& cfg,
             if (v.is_string() && !v.get<std::string>().empty()) contacts[k] = v.get<std::string>();
         }
     }
-    std::map<std::string, MediaIndexEntry> media_index;
-    for (const auto& mf : msg_files) merge_msgstore_media_index(mf, contacts, media_index, logger);
-    return reresolve_db_rows_locally(db, media_index, logger, stop_flag);
+    MediaMatchBundle media_bundle;
+    for (const auto& mf : msg_files) merge_msgstore_media_index_bundle(mf, contacts, media_bundle, logger);
+    return reresolve_db_rows_locally(db, media_bundle, logger, stop_flag);
 }
 
 std::filesystem::path download_drive_file_for_preview(const nlohmann::json& cfg,

@@ -730,7 +730,10 @@ std::vector<SyncedFileRow> ProtectedDatabase::query_explorer_files(const std::st
 }
 
 std::vector<SyncedFileRow> ProtectedDatabase::query_pending_drive_files() const {
-    return query_explorer_files("_Pending_Next_Backup", "");
+    auto out = query_explorer_files("_Pending_Next_Backup", "");
+    auto orph = query_explorer_files("_Orphaned_Deleted_Message", "");
+    out.insert(out.end(), std::make_move_iterator(orph.begin()), std::make_move_iterator(orph.end()));
+    return out;
 }
 
 std::vector<std::pair<std::string, std::string>> ProtectedDatabase::query_pulled_remote_md5s() const {

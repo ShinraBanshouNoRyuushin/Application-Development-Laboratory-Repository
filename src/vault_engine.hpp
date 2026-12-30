@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,14 @@ struct MediaIndexEntry {
     std::int64_t duration_sec = 0;
     std::int64_t width = 0;
     std::int64_t height = 0;
+    std::int64_t file_size = 0;
+};
+
+struct MediaMatchBundle {
+    std::map<std::string, MediaIndexEntry> by_name;
+    std::map<std::string, MediaIndexEntry> by_stem;
+    std::unordered_map<std::int64_t, std::vector<MediaIndexEntry>> by_size;
+    std::int64_t max_msgstore_ts_ms = 0;
 };
 
 nlohmann::json default_config();
@@ -67,6 +76,17 @@ void merge_msgstore_media_index(const std::filesystem::path& msgstore_path,
                                 const std::map<std::string, std::string>& contacts_map,
                                 std::map<std::string, MediaIndexEntry>& idx,
                                 TraceLogger* logger = nullptr);
+
+void merge_msgstore_media_index_bundle(const std::filesystem::path& msgstore_path,
+                                       const std::map<std::string, std::string>& contacts_map,
+                                       MediaMatchBundle& bundle,
+                                       TraceLogger* logger = nullptr);
+
+const MediaIndexEntry* lookup_media_entry(const MediaMatchBundle& bundle,
+                                          const std::string& file_name,
+                                          std::int64_t size_bytes,
+                                          std::int64_t file_ts_ms,
+                                          std::string* match_mode_out = nullptr);
 
 // Read-only Master Folder indexer -> populates perpetual Anti-Corruption DB (zero media duplication, zero DB archiving)
 IndexSummary index_google_drive_master(
