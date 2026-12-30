@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDialog>
 #include <QFrame>
 #include <QIcon>
@@ -34,7 +35,7 @@
 namespace wvs {
 
 inline constexpr const char* kAppName = "WhatsApp Vault Studio";
-inline constexpr const char* kAppVersion = "3.1.0-cpp23";
+inline constexpr const char* kAppVersion = "3.2.0-cpp23";
 
 const char* dark_stylesheet();
 QString format_bytes_q(std::int64_t bytes);
@@ -81,6 +82,8 @@ public:
     QTabWidget* tabs() const { return tabs_; }
     QSpinBox* interval_spin() const { return sp_interval_; }
     QSpinBox* workers_spin() const { return sp_workers_; }
+    QComboBox* log_level_combo() const { return cmb_log_level_; }
+    QTableWidget* explorer_table() const { return file_table_; }
     void close_logger();
 
 signals:
@@ -111,12 +114,15 @@ private:
     void update_cloud_badge();
     void refresh_dashboard_stats();
     void apply_visible_columns();
+    void apply_column_order();
+    void save_column_order();
     void refresh_explorer();
     void filter_chat_list();
     void populate_explorer_table();
     void explorer_header_menu(const QPoint& pos);
     void explorer_row_menu(const QPoint& pos);
     void open_explorer_row_default(int row_idx, int col_idx);
+    void open_explorer_row_local(const SyncedFileRow& row);
     void export_csv();
     void refresh_contacts();
     void save_contact_overrides();
@@ -124,7 +130,7 @@ private:
     void import_client_secret_json();
     void import_config_json();
     void browse_local_cache();
-    void browse_drive_folder(bool is_source);
+    void browse_drive_folder();
     void authorize_gdrive();
     void disconnect_gdrive();
     void verify_and_heal_db();
@@ -178,7 +184,6 @@ private:
     QPushButton* btn_disconnect_ = nullptr;
     QLabel* auth_status_lbl_ = nullptr;
     QLineEdit* ed_src_folder_ = nullptr;
-    QLineEdit* ed_vault_folder_ = nullptr;
     QLineEdit* ed_cache_dir_ = nullptr;
     QLineEdit* ed_key_hex_ = nullptr;
     QLabel* key_valid_lbl_ = nullptr;
@@ -192,6 +197,7 @@ private:
     QCheckBox* chk_admin_ = nullptr;
     QSpinBox* sp_interval_ = nullptr;
     QSpinBox* sp_workers_ = nullptr;
+    QComboBox* cmb_log_level_ = nullptr;
 };
 
 } // namespace wvs

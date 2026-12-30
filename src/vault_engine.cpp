@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <mutex>
 #include <regex>
+#include <set>
 #include <sstream>
 
 #include <sqlite3.h>
@@ -44,24 +45,81 @@ std::string utc_now_str() {
     return oss.str();
 }
 
+std::string col_text(sqlite3_stmt* st, int idx) {
+    const unsigned char* p = sqlite3_column_text(st, idx);
+    return p ? std::string(reinterpret_cast<const char*>(p)) : std::string{};
+}
+
+std::set<std::string> get_table_columns(sqlite3* conn, const char* table_name) {
+    std::set<std::string> cols;
+    sqlite3_stmt* st = nullptr;
+    const std::string sql = std::string("PRAGMA table_info(") + table_name + ");";
+    if (sqlite3_prepare_v2(conn, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            cols.insert(to_lower(col_text(st, 1)));
+        }
+        sqlite3_finalize(st);
+    }
+    return cols;
+}
+
+std::int64_t parse_iso8601_utc_ms(const std::string& iso) {
+    if (iso.size() < 19) return 0;
+    int y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
+    if (std::sscanf(iso.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d", &y, &mo, &d, &hh, &mm, &ss) != 6 &&
+        std::sscanf(iso.c_str(), "%4d-%2d-%2d %2d:%2d:%2d", &y, &mo, &d, &hh, &mm, &ss) != 6) {
+        return 0;
+    }
+    if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
+    std::tm tm_utc{};
+    tm_utc.tm_year = y - 1900;
+    tm_utc.tm_mon = mo - 1;
+    tm_utc.tm_mday = d;
+    tm_utc.tm_hour = hh;
+    tm_utc.tm_min = mm;
+    tm_utc.tm_sec = ss;
+#ifdef _WIN32
+    const std::time_t tt = _mkgmtime(&tm_utc);
+#else
+    const std::time_t tt = timegm(&tm_utc);
+#endif
+    if (tt <= 0) return 0;
+    return static_cast<std::int64_t>(tt) * 1000LL;
+}
+
+std::tuple<std::string, std::string, std::int64_t> format_epoch_ms_local(std::int64_t ts_ms) {
+    const std::time_t tt = static_cast<std::time_t>(ts_ms / 1000LL);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &tt);
+#else
+    localtime_r(&tt, &tm_buf);
+#endif
+    std::ostringstream m_oss, d_oss;
+    m_oss << std::put_time(&tm_buf, "%Y-%m");
+    d_oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
+    return {m_oss.str(), d_oss.str(), ts_ms};
+}
+
+// Timestamp priority: 1) msgstore exact epoch ms -> 2) Google Drive modifiedTime -> 3) filename YYYYMMDD -> 4) now
 std::tuple<std::string, std::string, std::int64_t> extract_month_and_datetime(
     const std::string& file_name,
     const std::string& modified_time,
     std::int64_t timestamp_ms = 0) {
     if (timestamp_ms > 100000000000LL) {
-        const std::time_t tt = static_cast<std::time_t>(timestamp_ms / 1000LL);
-        std::tm tm_buf{};
-#ifdef _WIN32
-        localtime_s(&tm_buf, &tt);
-#else
-        localtime_r(&tt, &tm_buf);
-#endif
-        std::ostringstream m_oss, d_oss;
-        m_oss << std::put_time(&tm_buf, "%Y-%m");
-        d_oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
-        return {m_oss.str(), d_oss.str(), timestamp_ms};
+        return format_epoch_ms_local(timestamp_ms);
     }
-    static const std::regex kDateRe(R"((20\d{2})(\d{2})(\d{2}))");
+    if (timestamp_ms > 1000000000LL && timestamp_ms <= 100000000000LL) {
+        // Seconds epoch -> milliseconds
+        return format_epoch_ms_local(timestamp_ms * 1000LL);
+    }
+
+    const std::int64_t drive_ms = parse_iso8601_utc_ms(modified_time);
+    if (drive_ms > 100000000000LL) {
+        return format_epoch_ms_local(drive_ms);
+    }
+
+    static const std::regex kDateRe(R"((20\d{2})[-_]?(\d{2})[-_]?(\d{2}))");
     std::smatch m;
     if (std::regex_search(file_name, m, kDateRe)) {
         const int y = std::stoi(m[1].str());
@@ -72,65 +130,22 @@ std::tuple<std::string, std::string, std::int64_t> extract_month_and_datetime(
             tm_buf.tm_year = y - 1900;
             tm_buf.tm_mon = mo - 1;
             tm_buf.tm_mday = d;
+            tm_buf.tm_hour = 12;
             const std::time_t tt = std::mktime(&tm_buf);
-            std::ostringstream m_oss, d_oss;
-            m_oss << std::setw(4) << std::setfill('0') << y << '-' << std::setw(2) << mo;
-            d_oss << std::setw(4) << std::setfill('0') << y << '-' << std::setw(2) << mo << '-' << std::setw(2) << d << " 00:00:00";
-            return {m_oss.str(), d_oss.str(), static_cast<std::int64_t>(tt) * 1000LL};
+            if (tt > 0) return format_epoch_ms_local(static_cast<std::int64_t>(tt) * 1000LL);
         }
     }
-    if (modified_time.size() >= 19) {
-        std::string dt = modified_time.substr(0, 19);
-        std::replace(dt.begin(), dt.end(), 'T', ' ');
-        return {dt.substr(0, 7), dt, 0};
-    }
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
-    std::tm tm_buf{};
-#ifdef _WIN32
-    localtime_s(&tm_buf, &tt);
-#else
-    localtime_r(&tt, &tm_buf);
-#endif
-    std::ostringstream m_oss, d_oss;
-    m_oss << std::put_time(&tm_buf, "%Y-%m");
-    d_oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
-    return {m_oss.str(), d_oss.str(), static_cast<std::int64_t>(tt) * 1000LL};
-}
 
-std::string col_text(sqlite3_stmt* st, int idx) {
-    const unsigned char* p = sqlite3_column_text(st, idx);
-    return p ? std::string(reinterpret_cast<const char*>(p)) : std::string{};
-}
-
-// Uploads ONLY the anti-corruption application database files (vault_index + txlog) to the DB-only Drive Vault folder.
-// Never copies media files or archives WhatsApp .crypt15 databases.
-void upload_db_only_vault_to_drive(GDriveClient& client,
-                                   const std::string& vault_folder_id,
-                                   ProtectedDatabase& db,
-                                   TraceLogger* logger) {
-    const auto snap = db.create_verified_snapshot();
-    if (snap.empty() || vault_folder_id.empty()) return;
-    try {
-        const auto existing = client.list_children(vault_folder_id, false);
-        std::string existing_snap_id, existing_tx_id;
-        for (const auto& e : existing) {
-            if (e.name == "vault_index_latest.sqlite") existing_snap_id = e.id;
-            if (e.name == "vault_index.txlog.jsonl") existing_tx_id = e.id;
-        }
-        client.upload_small_file(snap, vault_folder_id, "vault_index_latest.sqlite", existing_snap_id);
-        std::error_code ec;
-        if (std::filesystem::exists(db.txlog_path(), ec)) {
-            client.upload_small_file(db.txlog_path(), vault_folder_id, "vault_index.txlog.jsonl", existing_tx_id);
-        }
-        if (logger) logger->success("Synced database-only vault backup (vault_index_latest.sqlite + txlog) to Google Drive.");
-    } catch (const std::exception& exc) {
-        if (logger) logger->warn(std::string("Database-only Drive backup skipped: ") + exc.what());
-    }
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    return format_epoch_ms_local(now_ms);
 }
 
 // Merge contacts from a decrypted wa.db file into an existing contacts map (newer overrides older)
-void merge_wa_contacts_into(const std::filesystem::path& wa_db_path, std::map<std::string, std::string>& contacts) {
+void merge_wa_contacts_into(const std::filesystem::path& wa_db_path,
+                            std::map<std::string, std::string>& contacts,
+                            TraceLogger* logger = nullptr) {
     std::error_code ec;
     if (wa_db_path.empty() || !std::filesystem::exists(wa_db_path, ec)) return;
     sqlite3* conn = nullptr;
@@ -138,8 +153,17 @@ void merge_wa_contacts_into(const std::filesystem::path& wa_db_path, std::map<st
         if (conn) sqlite3_close(conn);
         return;
     }
+    const auto cols = get_table_columns(conn, "wa_contacts");
+    if (!cols.contains("jid")) {
+        sqlite3_close(conn);
+        return;
+    }
+    const std::string dn_col = cols.contains("display_name") ? "display_name" : "''";
+    const std::string wn_col = cols.contains("wa_name") ? "wa_name" : "''";
+    const std::string sql = "SELECT jid, " + dn_col + ", " + wn_col + " FROM wa_contacts WHERE jid IS NOT NULL;";
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(conn, "SELECT jid, display_name, wa_name FROM wa_contacts WHERE jid IS NOT NULL;", -1, &st, nullptr) == SQLITE_OK) {
+    int loaded = 0;
+    if (sqlite3_prepare_v2(conn, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
             const std::string jid = col_text(st, 0);
             const std::string dname = col_text(st, 1);
@@ -152,14 +176,18 @@ void merge_wa_contacts_into(const std::filesystem::path& wa_db_path, std::map<st
                     const std::string bare = jid.substr(0, at);
                     if (!contacts.contains(bare) || !dname.empty()) contacts[bare] = best;
                 }
+                ++loaded;
             }
         }
         sqlite3_finalize(st);
     }
     sqlite3_close(conn);
+    if (logger) {
+        logger->trace("Merged " + std::to_string(loaded) + " contacts from " + wa_db_path.filename().string());
+    }
 }
 
-// Re-resolve pending rows purely inside local ProtectedDatabase (zero Drive moves/copies)
+// Re-resolve pending rows purely inside local ProtectedDatabase (zero Drive mutations)
 int reresolve_db_rows_locally(ProtectedDatabase& db,
                               const std::map<std::string, MediaIndexEntry>& media_index,
                               TraceLogger* logger,
@@ -191,7 +219,7 @@ int reresolve_db_rows_locally(ProtectedDatabase& db,
     if (!updated_batch.empty()) {
         db.upsert_synced_files_batch(updated_batch);
         if (logger) {
-            logger->success("Resolved metadata locally for " + std::to_string(updated_batch.size()) + " previously pending entries (zero Drive mutations).");
+            logger->success("Resolved metadata locally for " + std::to_string(updated_batch.size()) + " previously pending entries.");
         }
     }
     return static_cast<int>(updated_batch.size());
@@ -212,16 +240,16 @@ nlohmann::json default_config() {
         {"sync_databases", true},
         {"sync_wa_db", true},
         {"always_admin", false},
+        {"log_level", "INFO"},
         {"gdrive_client_id", ""},
         {"gdrive_client_secret", ""},
         {"gdrive_source_folder_id", ""},
         {"gdrive_source_folder_name", ""},
-        {"gdrive_vault_folder_id", ""},
-        {"gdrive_vault_folder_name", ""},
         {"cloud_auto_sync", false},
         {"cloud_sync_interval_minutes", 15},
         {"cloud_workers", 6},
         {"visible_columns", nlohmann::json::array({"file_name", "chat_name", "category", "date_time", "size_bytes", "direction"})},
+        {"column_order", nlohmann::json::array()},
     };
 }
 
@@ -263,6 +291,7 @@ std::filesystem::path save_config(const nlohmann::json& cfg, const std::filesyst
     std::ofstream f(tmp);
     f << cfg.dump(2);
     f.close();
+    std::filesystem::remove(p, ec);
     std::filesystem::rename(tmp, p, ec);
     return p;
 }
@@ -370,10 +399,12 @@ void merge_msgstore_media_index(
 
     sqlite3* conn = nullptr;
     if (sqlite3_open(msgstore_path.string().c_str(), &conn) != SQLITE_OK) {
+        if (logger) logger->warn("Failed to open decrypted msgstore SQLite: " + msgstore_path.filename().string());
         if (conn) sqlite3_close(conn);
         return;
     }
 
+    // 1. Load JID table + LID->JID map (jid_map) so @lid chats resolve to real phone/contact names
     std::map<std::int64_t, std::string> jid_map;
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(conn, "SELECT _id, raw_string, user FROM jid;", -1, &st, nullptr) == SQLITE_OK) {
@@ -386,13 +417,33 @@ void merge_msgstore_media_index(
         sqlite3_finalize(st);
     }
 
+    std::map<std::int64_t, std::int64_t> lid_to_jid_row;
+    const auto jm_cols = get_table_columns(conn, "jid_map");
+    if (jm_cols.contains("lid_row_id") && jm_cols.contains("jid_row_id")) {
+        if (sqlite3_prepare_v2(conn, "SELECT lid_row_id, jid_row_id FROM jid_map;", -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                lid_to_jid_row[sqlite3_column_int64(st, 0)] = sqlite3_column_int64(st, 1);
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    auto resolve_jid_row = [&](std::int64_t jid_id) -> std::string {
+        if (lid_to_jid_row.contains(jid_id)) {
+            const auto mapped = lid_to_jid_row[jid_id];
+            if (jid_map.contains(mapped) && !jid_map[mapped].empty()) return jid_map[mapped];
+        }
+        return jid_map.contains(jid_id) ? jid_map[jid_id] : std::string{};
+    };
+
+    // 2. Load chat table
     std::map<std::int64_t, std::pair<std::string, std::string>> chat_info;
     if (sqlite3_prepare_v2(conn, "SELECT _id, jid_row_id, subject FROM chat;", -1, &st, nullptr) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
             const auto cid = sqlite3_column_int64(st, 0);
             const auto jid_id = sqlite3_column_int64(st, 1);
             const std::string subj = col_text(st, 2);
-            const std::string raw_jid = jid_map.contains(jid_id) ? jid_map[jid_id] : "";
+            const std::string raw_jid = resolve_jid_row(jid_id);
             const auto at = raw_jid.find('@');
             const std::string bare = (at != std::string::npos) ? raw_jid.substr(0, at) : (!raw_jid.empty() ? raw_jid : std::to_string(cid));
             std::string name = subj;
@@ -404,47 +455,84 @@ void merge_msgstore_media_index(
         sqlite3_finalize(st);
     }
 
-    const char* sql =
-        "SELECT mm.file_path, mm.mime_type, mm.file_hash, mm.media_duration, mm.width, mm.height, "
-        "mm.media_caption, m.chat_row_id, m.from_me, m.timestamp, m.key_id, m.sender_jid_row_id "
-        "FROM message_media mm JOIN message m ON mm.message_row_id = m._id "
-        "WHERE mm.file_path IS NOT NULL AND mm.file_path != '';";
-    if (sqlite3_prepare_v2(conn, sql, -1, &st, nullptr) == SQLITE_OK) {
-        while (sqlite3_step(st) == SQLITE_ROW) {
-            std::string fp = col_text(st, 0);
-            std::replace(fp.begin(), fp.end(), '\\', '/');
-            const std::string fname = std::filesystem::path(fp).filename().string();
-            if (fname.empty()) continue;
-            const auto chat_row = sqlite3_column_int64(st, 7);
-            const auto [chat_id, chat_name] = chat_info.contains(chat_row)
-                                                  ? chat_info[chat_row]
-                                                  : std::make_pair(std::string{}, std::string{"_Pending_Next_Backup"});
-            const auto sender_row = sqlite3_column_int64(st, 11);
-            const std::int64_t ts_raw = sqlite3_column_int64(st, 9);
-            auto [month, dt_str, ts_ms] = extract_month_and_datetime(fname, "", ts_raw);
+    // 3. Dynamically inspect message_media + message columns (handles ALL WhatsApp schema versions!)
+    const auto mm_cols = get_table_columns(conn, "message_media");
+    const auto m_cols = get_table_columns(conn, "message");
+    int extracted = 0;
 
-            MediaIndexEntry e;
-            e.chat_id = chat_id;
-            e.chat_name = chat_name;
-            e.timestamp_ms = ts_ms;
-            e.date_time = dt_str;
-            e.month = month;
-            e.direction = (sqlite3_column_int(st, 8) == 1) ? "Sent" : "Received";
-            e.sender_jid = jid_map.contains(sender_row) ? jid_map[sender_row] : "";
-            e.mime_type = col_text(st, 1);
-            e.caption = col_text(st, 6);
-            e.media_hash = col_text(st, 2);
-            e.message_id = col_text(st, 10);
-            e.duration_sec = sqlite3_column_int64(st, 3);
-            e.width = sqlite3_column_int64(st, 4);
-            e.height = sqlite3_column_int64(st, 5);
-            idx[to_lower(fname)] = std::move(e);
+    if (!mm_cols.empty() && !m_cols.empty() && mm_cols.contains("message_row_id")) {
+        const std::string fp_expr = mm_cols.contains("file_path") ? "mm.file_path" : "''";
+        const std::string fn_expr = mm_cols.contains("file_name") ? "mm.file_name"
+                                  : (mm_cols.contains("media_name") ? "mm.media_name" : "''");
+        const std::string mime_expr = mm_cols.contains("mime_type") ? "mm.mime_type" : "''";
+        const std::string hash_expr = mm_cols.contains("file_hash") ? "mm.file_hash" : "''";
+        const std::string dur_expr = mm_cols.contains("media_duration") ? "mm.media_duration" : "0";
+        const std::string w_expr = mm_cols.contains("width") ? "mm.width" : "0";
+        const std::string h_expr = mm_cols.contains("height") ? "mm.height" : "0";
+        const std::string cap_expr = mm_cols.contains("media_caption") ? "mm.media_caption"
+                                   : (m_cols.contains("text_data") ? "m.text_data" : "''");
+        const std::string chat_expr = m_cols.contains("chat_row_id") ? "m.chat_row_id" : "0";
+        const std::string from_expr = m_cols.contains("from_me") ? "m.from_me" : "0";
+        const std::string ts_expr = m_cols.contains("timestamp") ? "m.timestamp" : "0";
+        const std::string key_expr = m_cols.contains("key_id") ? "m.key_id" : "''";
+        const std::string sender_expr = m_cols.contains("sender_jid_row_id") ? "m.sender_jid_row_id" : "0";
+
+        const std::string sql =
+            "SELECT " + fp_expr + ", " + fn_expr + ", " + mime_expr + ", " + hash_expr + ", " +
+            dur_expr + ", " + w_expr + ", " + h_expr + ", " + cap_expr + ", " +
+            chat_expr + ", " + from_expr + ", " + ts_expr + ", " + key_expr + ", " + sender_expr + " "
+            "FROM message_media mm JOIN message m ON mm.message_row_id = m._id "
+            "WHERE (" + fp_expr + " IS NOT NULL AND " + fp_expr + " != '') "
+            "   OR (" + fn_expr + " IS NOT NULL AND " + fn_expr + " != '');";
+
+        if (sqlite3_prepare_v2(conn, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                std::string fp = col_text(st, 0);
+                std::string fn_alt = col_text(st, 1);
+                std::replace(fp.begin(), fp.end(), '\\', '/');
+                const std::string fname = !fp.empty() ? std::filesystem::path(fp).filename().string() : fn_alt;
+                if (fname.empty() && fn_alt.empty()) continue;
+
+                const auto chat_row = sqlite3_column_int64(st, 8);
+                const auto [chat_id, chat_name] = chat_info.contains(chat_row)
+                                                      ? chat_info[chat_row]
+                                                      : std::make_pair(std::string{}, std::string{"_Pending_Next_Backup"});
+                const auto sender_row = sqlite3_column_int64(st, 12);
+                const std::int64_t ts_raw = sqlite3_column_int64(st, 10);
+                auto [month, dt_str, ts_ms] = extract_month_and_datetime(fname.empty() ? fn_alt : fname, "", ts_raw);
+
+                MediaIndexEntry e;
+                e.chat_id = chat_id;
+                e.chat_name = chat_name;
+                e.timestamp_ms = ts_ms;
+                e.date_time = dt_str;
+                e.month = month;
+                e.direction = (sqlite3_column_int(st, 9) == 1) ? "Sent" : "Received";
+                e.sender_jid = resolve_jid_row(sender_row);
+                e.mime_type = col_text(st, 2);
+                e.caption = col_text(st, 7);
+                e.media_hash = col_text(st, 3);
+                e.message_id = col_text(st, 11);
+                e.duration_sec = sqlite3_column_int64(st, 4);
+                e.width = sqlite3_column_int64(st, 5);
+                e.height = sqlite3_column_int64(st, 6);
+
+                if (!fname.empty()) idx[to_lower(fname)] = e;
+                if (!fn_alt.empty() && to_lower(fn_alt) != to_lower(fname)) idx[to_lower(fn_alt)] = e;
+                ++extracted;
+            }
+            sqlite3_finalize(st);
+        } else if (logger) {
+            logger->warn("SQL query failed on " + msgstore_path.filename().string() + ": " + sqlite3_errmsg(conn));
         }
-        sqlite3_finalize(st);
     } else if (logger) {
-        logger->warn("Could not fully query message_media from " + msgstore_path.filename().string());
+        logger->warn("msgstore schema missing message_media/message tables: " + msgstore_path.filename().string());
     }
+
     sqlite3_close(conn);
+    if (logger) {
+        logger->debug("Extracted " + std::to_string(extracted) + " media metadata records from " + msgstore_path.filename().string());
+    }
 }
 
 IndexSummary index_google_drive_master(
@@ -454,7 +542,6 @@ IndexSummary index_google_drive_master(
     const std::atomic<bool>* stop_flag,
     const std::filesystem::path& base_dir) {
     const std::string src_id = parse_drive_folder_id(cfg.value("gdrive_source_folder_id", ""));
-    const std::string vault_id = parse_drive_folder_id(cfg.value("gdrive_vault_folder_id", ""));
     if (src_id.empty()) {
         throw std::runtime_error("Please select your Google Drive FolderSync Master Folder in Settings.");
     }
@@ -466,13 +553,17 @@ IndexSummary index_google_drive_master(
     std::filesystem::create_directories(staging_dbs, ec);
 
     const auto t0 = std::chrono::steady_clock::now();
-    if (logger) logger->info("Reading Google Drive FolderSync Master Folder (read-only, zero media duplication)...");
-    const auto src_files = client.walk_folder_files(src_id, nullptr, stop_flag);
+    if (logger) logger->info("Scanning Google Drive FolderSync Master Folder (100% read-only, local-only DB vault)...");
+    const auto src_files = client.walk_folder_files(
+        src_id,
+        [logger](const std::string& folder_rel) {
+            if (logger) logger->trace("Walking Drive folder: " + folder_rel);
+        },
+        stop_flag);
     if (stop_flag && stop_flag->load()) return {true, 0, 0, 0, 0, 0};
     if (logger) logger->info("Discovered " + std::to_string(src_files.size()) + " files in Master Folder.");
 
     // 1. Collect ALL persisted WhatsApp .crypt15 databases (oldest -> newest) for perpetual metadata accumulation.
-    //    FolderSync preserves all older DBs unidirectionally, so we NEVER copy/archive them on Drive.
     std::vector<DriveFileMeta> wa_dbs;
     std::vector<DriveFileMeta> msgstore_dbs;
     for (const auto& dbf : src_files) {
@@ -491,6 +582,11 @@ IndexSummary index_google_drive_master(
     std::sort(wa_dbs.begin(), wa_dbs.end(), oldest_first);
     std::sort(msgstore_dbs.begin(), msgstore_dbs.end(), oldest_first);
 
+    if (logger) {
+        logger->debug("Found " + std::to_string(wa_dbs.size()) + " wa*.db.crypt15 and " +
+                      std::to_string(msgstore_dbs.size()) + " msgstore*.db.crypt15 files on Drive.");
+    }
+
     std::map<std::string, std::string> known_remote_md5s;
     for (const auto& [rid, md5] : db.query_pulled_remote_md5s()) known_remote_md5s[rid] = md5;
 
@@ -506,7 +602,10 @@ IndexSummary index_google_drive_master(
                                     known_remote_md5s[dbf.id] == dbf.md5_checksum &&
                                     std::filesystem::exists(dec_local, ec) &&
                                     std::filesystem::file_size(dec_local, ec) > 0;
-        if (already_cached) return dec_local;
+        if (already_cached) {
+            if (logger) logger->trace("Using cached decrypted DB: " + dbf.name);
+            return dec_local;
+        }
 
         if (logger) logger->info("Downloading WhatsApp DB for local decryption: " + dbf.name);
         client.download_file(dbf.id, enc_local);
@@ -527,7 +626,7 @@ IndexSummary index_google_drive_master(
         for (const auto& dbf : wa_dbs) {
             if (stop_flag && stop_flag->load()) break;
             const auto dec = ensure_decrypted_db(dbf);
-            if (!dec.empty()) merge_wa_contacts_into(dec, contacts_map);
+            if (!dec.empty()) merge_wa_contacts_into(dec, contacts_map, logger);
         }
     }
     if (cfg.contains("contacts_map") && cfg["contacts_map"].is_object()) {
@@ -554,7 +653,7 @@ IndexSummary index_google_drive_master(
         }
     }
 
-    // 4. Filter media files from Master Folder & index directly into Anti-Corruption SQLite DB (ZERO Drive copies!)
+    // 4. Filter media files from Master Folder & index directly into Local Anti-Corruption SQLite DB
     const bool include_sent = cfg.value("include_sent_folder", true);
     const bool skip_stickers = cfg.value("skip_stickers", false);
     std::vector<DriveFileMeta> candidates;
@@ -574,6 +673,8 @@ IndexSummary index_google_drive_master(
     int indexed = 0;
     int unchanged = 0;
     int errors = 0;
+    int matched_count = 0;
+    int pending_count = 0;
     std::vector<SyncedFileRow> batch;
     batch.reserve(256);
 
@@ -590,58 +691,61 @@ IndexSummary index_google_drive_master(
         try {
             const auto mit = media_index.find(to_lower(f.name));
             const bool has_m = (mit != media_index.end());
+            if (has_m) ++matched_count;
+            else ++pending_count;
+
             const bool already_indexed = known_remote_md5s.contains(f.id) &&
                                          (f.md5_checksum.empty() || known_remote_md5s[f.id] == f.md5_checksum);
 
-            // If already indexed and we have no new metadata enrichment, skip rapidly
-            if (already_indexed && !has_m) {
-                ++unchanged;
-            } else {
-                const std::string chat_name = sanitize_folder_name(has_m ? mit->second.chat_name : "_Pending_Next_Backup");
-                const std::string cat = detect_category(f.rel_path, f.name);
-                std::string month = has_m ? mit->second.month : "";
-                std::string dt_str = has_m ? mit->second.date_time : "";
-                std::int64_t ts_ms = has_m ? mit->second.timestamp_ms : 0;
-                if (month.empty() || dt_str.empty()) {
-                    auto [m2, d2, t2] = extract_month_and_datetime(f.name, f.modified_time);
-                    month = m2;
-                    dt_str = d2;
-                    ts_ms = t2;
-                }
-
-                SyncedFileRow row;
-                row.file_key = "drive:" + f.id;
-                row.rel_path = f.rel_path;
-                row.file_name = f.name;
-                row.chat_id = has_m ? mit->second.chat_id : "";
-                row.chat_name = chat_name;
-                row.category = cat;
-                row.month = month;
-                row.timestamp_ms = ts_ms;
-                row.date_time = dt_str;
-                row.size_bytes = f.size_bytes;
-                row.direction = has_m ? mit->second.direction : (to_lower(f.rel_path).find("/sent/") != std::string::npos ? "Sent" : "Received");
-                row.sender_jid = has_m ? mit->second.sender_jid : "";
-                row.mime_type = (has_m && !mit->second.mime_type.empty()) ? mit->second.mime_type : f.mime_type;
-                row.caption = has_m ? mit->second.caption : "";
-                row.media_hash = has_m ? mit->second.media_hash : "";
-                row.message_id = has_m ? mit->second.message_id : "";
-                row.duration_sec = has_m ? mit->second.duration_sec : 0;
-                row.width = has_m ? mit->second.width : 0;
-                row.height = has_m ? mit->second.height : 0;
-                row.drive_file_id = f.id;
-                row.drive_md5 = f.md5_checksum;
-                row.drive_web_link = !f.web_view_link.empty() ? f.web_view_link : drive_file_web_url(f.id);
-                row.drive_parent_id = f.parents.empty() ? "" : f.parents.front();
-                batch.push_back(std::move(row));
-                if (!already_indexed) {
-                    db.upsert_pulled_remote({f.id, f.rel_path, f.md5_checksum, f.size_bytes, f.modified_time, ""});
-                    ++indexed;
-                } else {
-                    ++unchanged;
-                }
-                if (batch.size() >= 250) flush_batch();
+            const std::string chat_name = sanitize_folder_name(has_m ? mit->second.chat_name : "_Pending_Next_Backup");
+            const std::string cat = detect_category(f.rel_path, f.name);
+            std::string month = has_m ? mit->second.month : "";
+            std::string dt_str = has_m ? mit->second.date_time : "";
+            std::int64_t ts_ms = has_m ? mit->second.timestamp_ms : 0;
+            if (month.empty() || dt_str.empty() || ts_ms <= 0) {
+                auto [m2, d2, t2] = extract_month_and_datetime(f.name, f.modified_time, ts_ms);
+                month = m2;
+                dt_str = d2;
+                ts_ms = t2;
             }
+
+            if (logger) {
+                logger->trace("Index file=" + f.name + " chat=" + chat_name + " dt=" + dt_str +
+                              " matched=" + std::string(has_m ? "yes" : "no(pending)"));
+            }
+
+            SyncedFileRow row;
+            row.file_key = "drive:" + f.id;
+            row.rel_path = f.rel_path;
+            row.file_name = f.name;
+            row.chat_id = has_m ? mit->second.chat_id : "";
+            row.chat_name = chat_name;
+            row.category = cat;
+            row.month = month;
+            row.timestamp_ms = ts_ms;
+            row.date_time = dt_str;
+            row.size_bytes = f.size_bytes;
+            row.direction = has_m ? mit->second.direction : (to_lower(f.rel_path).find("/sent/") != std::string::npos ? "Sent" : "Received");
+            row.sender_jid = has_m ? mit->second.sender_jid : "";
+            row.mime_type = (has_m && !mit->second.mime_type.empty()) ? mit->second.mime_type : f.mime_type;
+            row.caption = has_m ? mit->second.caption : "";
+            row.media_hash = has_m ? mit->second.media_hash : "";
+            row.message_id = has_m ? mit->second.message_id : "";
+            row.duration_sec = has_m ? mit->second.duration_sec : 0;
+            row.width = has_m ? mit->second.width : 0;
+            row.height = has_m ? mit->second.height : 0;
+            row.drive_file_id = f.id;
+            row.drive_md5 = f.md5_checksum;
+            row.drive_web_link = !f.web_view_link.empty() ? f.web_view_link : drive_file_web_url(f.id);
+            row.drive_parent_id = f.parents.empty() ? "" : f.parents.front();
+            batch.push_back(std::move(row));
+            if (!already_indexed) {
+                db.upsert_pulled_remote({f.id, f.rel_path, f.md5_checksum, f.size_bytes, f.modified_time, ""});
+                ++indexed;
+            } else {
+                ++unchanged;
+            }
+            if (batch.size() >= 250) flush_batch();
         } catch (const std::exception& exc) {
             ++errors;
             if (logger) logger->error(std::string("Index error for ") + f.name + ": " + exc.what());
@@ -654,7 +758,7 @@ IndexSummary index_google_drive_master(
             const double eta = rate > 0.0 ? static_cast<double>(total - d) / rate : 0.0;
             progress_cb(d, total,
                         "Indexed " + std::to_string(d) + "/" + std::to_string(total) +
-                        " (" + std::to_string(indexed) + " new, " + std::to_string(unchanged) + " unchanged)",
+                        " (" + std::to_string(indexed) + " new, " + std::to_string(unchanged) + " updated)",
                         eta);
         }
     }
@@ -664,12 +768,14 @@ IndexSummary index_google_drive_master(
         reresolve_db_rows_locally(db, media_index, logger, stop_flag);
     }
 
-    db.set_meta("last_master_index", utc_now_str());
-    if (!vault_id.empty()) {
-        upload_db_only_vault_to_drive(client, vault_id, db, logger);
-    } else {
-        db.create_verified_snapshot();
+    if (logger) {
+        logger->debug("Match summary: matched_in_msgstore=" + std::to_string(matched_count) +
+                      ", pending_next_backup=" + std::to_string(pending_count));
     }
+
+    db.set_meta("last_master_index", utc_now_str());
+    db.create_verified_snapshot();
+    if (logger) logger->success("Local anti-corruption database vault verified & snapshotted (zero Drive uploads).");
     return {stop_flag && stop_flag->load(), total, indexed, unchanged, errors, dbs_processed};
 }
 
@@ -694,7 +800,7 @@ int reresolve_pending_metadata(const nlohmann::json& cfg,
     std::sort(msg_files.begin(), msg_files.end());
 
     std::map<std::string, std::string> contacts;
-    for (const auto& wf : wa_files) merge_wa_contacts_into(wf, contacts);
+    for (const auto& wf : wa_files) merge_wa_contacts_into(wf, contacts, logger);
     if (cfg.contains("contacts_map") && cfg["contacts_map"].is_object()) {
         for (const auto& [k, v] : cfg["contacts_map"].items()) {
             if (v.is_string() && !v.get<std::string>().empty()) contacts[k] = v.get<std::string>();

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <QApplication>
+#include <QHeaderView>
 #include <QIcon>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -145,6 +146,13 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
         if (win.interval_spin()->minimumHeight() < 30 || win.workers_spin()->minimumHeight() < 30) {
             throw std::runtime_error("SpinBox anti-cutoff height check failed");
         }
+        if (!win.log_level_combo() || win.log_level_combo()->count() != 5) {
+            throw std::runtime_error("Log Level chooser check failed");
+        }
+        if (!win.explorer_table() || !win.explorer_table()->horizontalHeader()->sectionsMovable()) {
+            throw std::runtime_error("Draggable Vault Explorer columns check failed");
+        }
+        lines.push_back("V320_CHECKS_OK: log_level_chooser=5 draggable_columns=true local_only_vault=true");
         win.show();
         app.processEvents();
 

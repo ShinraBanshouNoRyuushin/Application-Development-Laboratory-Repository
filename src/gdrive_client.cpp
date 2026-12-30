@@ -34,7 +34,7 @@ constexpr const char* kFolderMime = "application/vnd.google-apps.folder";
 constexpr const wchar_t* kOAuthAuthHost = L"accounts.google.com";
 constexpr const wchar_t* kOAuthTokenHost = L"oauth2.googleapis.com";
 constexpr const wchar_t* kApiHost = L"www.googleapis.com";
-constexpr const wchar_t* kUserAgent = L"WhatsAppVaultStudio/3.0.0 (Cpp23; GoogleDriveAPIv3)";
+constexpr const wchar_t* kUserAgent = L"WhatsAppVaultStudio/3.2.0 (Cpp23; GoogleDriveAPIv3)";
 
 std::string trim_copy(const std::string& s) {
     const auto b = s.find_first_not_of(" \t\r\n");
@@ -230,6 +230,8 @@ void GDriveClient::save_token() {
     std::ofstream f(tmp);
     f << token_.dump(2);
     f.close();
+    std::filesystem::remove(token_path_, ec);
+    ec.clear();
     std::filesystem::rename(tmp, token_path_, ec);
 }
 
@@ -394,7 +396,7 @@ nlohmann::json GDriveClient::authorize_interactive(int timeout_sec) {
     const std::string html =
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
         "<html><body style='font-family:Segoe UI,sans-serif;background:#0f172a;color:#e2e8f0;padding:40px;text-align:center;'>"
-        "<h2 style='color:#10b981;'>WhatsApp Vault Studio v3.0.0 (C++23)</h2>"
+        "<h2 style='color:#10b981;'>WhatsApp Vault Studio v3.2.0 (C++23)</h2>"
         "<p>Authorization received. You can close this browser tab and return to the application.</p>"
         "</body></html>";
     if (cli != INVALID_SOCKET) {
@@ -497,7 +499,12 @@ nlohmann::json GDriveClient::request_json(const std::wstring& method,
             token_["expires_at"] = 0;
             continue;
         }
-        if ((resp.status == 429 || resp.status >= 500) && attempt < retries - 1) {
+        const bool is_rate_limit_403 =
+            (resp.status == 403) &&
+            (resp.body.find("rateLimitExceeded") != std::string::npos ||
+             resp.body.find("userRateLimitExceeded") != std::string::npos ||
+             resp.body.find("RATE_LIMIT_EXCEEDED") != std::string::npos);
+        if ((is_rate_limit_403 || resp.status == 429 || resp.status >= 500) && attempt < retries - 1) {
             std::this_thread::sleep_for(std::chrono::seconds(std::min(16, 1 << attempt)));
             continue;
         }
@@ -647,23 +654,48 @@ DriveFileMeta GDriveClient::move_file_server_side(const std::string& file_id,
 
 std::filesystem::path GDriveClient::download_file(const std::string& file_id, const std::filesystem::path& dest_path) {
     const std::string fid = parse_drive_folder_id(file_id);
-    const std::string tok = ensure_access_token();
-    const auto resp = http_request(
-        kApiHost, L"GET",
-        utf8_to_wide("/drive/v3/files/" + fid + "?alt=media&supportsAllDrives=true"),
-        {{L"Authorization", L"Bearer " + utf8_to_wide(tok)}},
-        {});
-    if (resp.status < 200 || resp.status >= 300) {
-        throw std::runtime_error("Drive download failed (" + std::to_string(resp.status) + ")");
+    constexpr int kMaxRetries = 5;
+    for (int attempt = 0; attempt < kMaxRetries; ++attempt) {
+        const std::string tok = ensure_access_token();
+        const auto resp = http_request(
+            kApiHost, L"GET",
+            utf8_to_wide("/drive/v3/files/" + fid + "?alt=media&supportsAllDrives=true"),
+            {{L"Authorization", L"Bearer " + utf8_to_wide(tok)}},
+            {});
+        if (resp.status >= 200 && resp.status < 300) {
+            std::error_code ec;
+            std::filesystem::create_directories(dest_path.parent_path(), ec);
+            const auto part = std::filesystem::path(dest_path.string() + ".part");
+            std::ofstream out(part, std::ios::binary | std::ios::trunc);
+            if (!out) throw std::runtime_error("Cannot open local file for write: " + part.string());
+            out.write(resp.body.data(), static_cast<std::streamsize>(resp.body.size()));
+            out.close();
+            std::filesystem::remove(dest_path, ec);
+            ec.clear();
+            std::filesystem::rename(part, dest_path, ec);
+            if (ec) {
+                std::filesystem::copy_file(part, dest_path, std::filesystem::copy_options::overwrite_existing, ec);
+                std::filesystem::remove(part, ec);
+            }
+            return dest_path;
+        }
+        if (resp.status == 401 && attempt == 0 && !token_.value("refresh_token", "").empty()) {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            token_["expires_at"] = 0;
+            continue;
+        }
+        const bool is_rate_limit_403 =
+            (resp.status == 403) &&
+            (resp.body.find("rateLimitExceeded") != std::string::npos ||
+             resp.body.find("userRateLimitExceeded") != std::string::npos ||
+             resp.body.find("RATE_LIMIT_EXCEEDED") != std::string::npos);
+        if ((is_rate_limit_403 || resp.status == 429 || resp.status >= 500) && attempt < kMaxRetries - 1) {
+            std::this_thread::sleep_for(std::chrono::seconds(std::min(16, 1 << attempt)));
+            continue;
+        }
+        throw std::runtime_error("Drive download failed (" + std::to_string(resp.status) + "): " + resp.body.substr(0, 240));
     }
-    std::error_code ec;
-    std::filesystem::create_directories(dest_path.parent_path(), ec);
-    const auto part = std::filesystem::path(dest_path.string() + ".part");
-    std::ofstream out(part, std::ios::binary);
-    out.write(resp.body.data(), static_cast<std::streamsize>(resp.body.size()));
-    out.close();
-    std::filesystem::rename(part, dest_path, ec);
-    return dest_path;
+    throw std::runtime_error("Drive download exhausted retries");
 }
 
 DriveFileMeta GDriveClient::upload_small_file(const std::filesystem::path& local_path,
