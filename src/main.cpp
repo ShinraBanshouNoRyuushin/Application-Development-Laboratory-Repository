@@ -152,7 +152,11 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
         if (!win.explorer_table() || !win.explorer_table()->horizontalHeader()->sectionsMovable()) {
             throw std::runtime_error("Draggable Vault Explorer columns check failed");
         }
-        lines.push_back("V320_CHECKS_OK: log_level_chooser=5 draggable_columns=true local_only_vault=true");
+        if (win.session_log_path().empty() || !std::filesystem::exists(win.session_log_path(), ec) ||
+            std::filesystem::file_size(win.session_log_path(), ec) == 0) {
+            throw std::runtime_error("Separate session log file check failed");
+        }
+        lines.push_back("V321_CHECKS_OK: separate_log_file=true log_level_chooser=5 draggable_columns=true local_only_vault=true");
         win.show();
         app.processEvents();
 

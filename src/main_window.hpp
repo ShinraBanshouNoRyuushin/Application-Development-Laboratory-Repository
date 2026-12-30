@@ -35,7 +35,7 @@
 namespace wvs {
 
 inline constexpr const char* kAppName = "WhatsApp Vault Studio";
-inline constexpr const char* kAppVersion = "3.2.0-cpp23";
+inline constexpr const char* kAppVersion = "3.2.1-cpp23";
 
 const char* dark_stylesheet();
 QString format_bytes_q(std::int64_t bytes);
@@ -85,6 +85,7 @@ public:
     QComboBox* log_level_combo() const { return cmb_log_level_; }
     QTableWidget* explorer_table() const { return file_table_; }
     void close_logger();
+    const std::filesystem::path& session_log_path() const { return session_log_path_; }
 
 signals:
     void log_emitted(const QString& level, const QString& msg);
@@ -144,6 +145,7 @@ private:
     bool self_test_mode_ = false;
     std::atomic<bool> stop_flag_{false};
     std::atomic<bool> worker_running_{false};
+    std::filesystem::path session_log_path_;
     std::unique_ptr<TraceLogger> logger_;
     QIcon app_icon_;
     QSystemTrayIcon* tray_ = nullptr;

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -91,6 +92,7 @@ public:
 
     void upsert_synced_file(const SyncedFileRow& row);
     void upsert_synced_files_batch(const std::vector<SyncedFileRow>& rows);
+    int prune_stale_rows(const std::set<std::string>& valid_keys);
     void upsert_pulled_remote(const PulledRemoteRow& row);
     void upsert_contact_lid(const ContactLidRow& row);
     void set_meta(const std::string& key, const std::string& value);

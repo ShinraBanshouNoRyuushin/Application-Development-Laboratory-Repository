@@ -155,12 +155,17 @@ void merge_wa_contacts_into(const std::filesystem::path& wa_db_path,
     }
     const auto cols = get_table_columns(conn, "wa_contacts");
     if (!cols.contains("jid")) {
+        if (logger) logger->debug("wa.db has no wa_contacts.jid column: " + wa_db_path.filename().string());
         sqlite3_close(conn);
         return;
     }
     const std::string dn_col = cols.contains("display_name") ? "display_name" : "''";
     const std::string wn_col = cols.contains("wa_name") ? "wa_name" : "''";
-    const std::string sql = "SELECT jid, " + dn_col + ", " + wn_col + " FROM wa_contacts WHERE jid IS NOT NULL;";
+    const std::string gn_col = cols.contains("given_name") ? "given_name" : "''";
+    const std::string fn_col = cols.contains("family_name") ? "family_name" : "''";
+    const std::string sn_col = cols.contains("sort_name") ? "sort_name" : "''";
+    const std::string sql = "SELECT jid, " + dn_col + ", " + wn_col + ", " + gn_col + ", " + fn_col + ", " + sn_col +
+                            " FROM wa_contacts WHERE jid IS NOT NULL;";
     sqlite3_stmt* st = nullptr;
     int loaded = 0;
     if (sqlite3_prepare_v2(conn, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
@@ -168,7 +173,14 @@ void merge_wa_contacts_into(const std::filesystem::path& wa_db_path,
             const std::string jid = col_text(st, 0);
             const std::string dname = col_text(st, 1);
             const std::string wname = col_text(st, 2);
-            const std::string best = !dname.empty() ? dname : wname;
+            const std::string gname = col_text(st, 3);
+            const std::string fname = col_text(st, 4);
+            const std::string sname = col_text(st, 5);
+            std::string full_gf = gname;
+            if (!fname.empty()) full_gf += (full_gf.empty() ? "" : " ") + fname;
+            const std::string best = !dname.empty() ? dname
+                                   : (!full_gf.empty() ? full_gf
+                                   : (!sname.empty() ? sname : wname));
             if (!jid.empty() && !best.empty()) {
                 contacts[jid] = best;
                 const auto at = jid.find('@');
@@ -223,6 +235,39 @@ int reresolve_db_rows_locally(ProtectedDatabase& db,
         }
     }
     return static_cast<int>(updated_batch.size());
+}
+
+bool is_whatsapp_internal_junk(const DriveFileMeta& f) {
+    if (f.size_bytes <= 0) return true;
+    const std::string nm_low = to_lower(f.name);
+    if (nm_low.empty() || nm_low.starts_with(".")) return true;
+    if (nm_low.ends_with(".crypt15") || nm_low.ends_with(".crypt14") || nm_low.ends_with(".nomedia") ||
+        nm_low.ends_with(".tmp") || nm_low.ends_with(".bak") || nm_low.ends_with(".enc") ||
+        nm_low.ends_with(".thumb") || nm_low.ends_with(".db") || nm_low.ends_with(".db-wal") ||
+        nm_low.ends_with(".db-shm") || nm_low.ends_with(".log")) {
+        return true;
+    }
+
+    std::string rel_low = to_lower(f.rel_path);
+    std::replace(rel_low.begin(), rel_low.end(), '\\', '/');
+    // Skip any hidden dot-folder segment (.Shared, .Thumbs, .Statuses, .Links, .StickerThumbs, .Trash, etc.)
+    {
+        std::istringstream iss(rel_low);
+        std::string seg;
+        while (std::getline(iss, seg, '/')) {
+            if (!seg.empty() && seg[0] == '.') return true;
+            if (seg == "databases" || seg == "backups" || seg == "cache" || seg == "code_cache" ||
+                seg == "logs" || seg == "shared_prefs" || seg == "no_backup" || seg == "app_textures" ||
+                seg == "wallpaper" || seg == "whatsapp profile pictures" || seg == "profile pictures") {
+                return true;
+            }
+        }
+    }
+
+    const std::string ext = to_lower(std::filesystem::path(f.name).extension().string());
+    // Skip extensionless WhatsApp internal cache/hash blobs (e.g. -XrxLdrpAODKC54...)
+    if (ext.empty()) return true;
+    return false;
 }
 
 } // namespace
@@ -569,6 +614,10 @@ IndexSummary index_google_drive_master(
     for (const auto& dbf : src_files) {
         const std::string nm = to_lower(dbf.name);
         if (!nm.ends_with(".crypt15")) continue;
+        if (nm.find("increment") != std::string::npos) {
+            if (logger) logger->debug("Skipping WhatsApp incremental delta file (not a standalone SQLite DB): " + dbf.name);
+            continue;
+        }
         if (nm.starts_with("wa") && nm.find(".db.crypt15") != std::string::npos) {
             wa_dbs.push_back(dbf);
         } else if (nm.starts_with("msgstore") && nm.find(".db.crypt15") != std::string::npos) {
@@ -657,16 +706,23 @@ IndexSummary index_google_drive_master(
     const bool include_sent = cfg.value("include_sent_folder", true);
     const bool skip_stickers = cfg.value("skip_stickers", false);
     std::vector<DriveFileMeta> candidates;
+    int skipped_internal = 0;
     if (cfg.value("sync_media", true)) {
         for (const auto& f : src_files) {
+            if (is_whatsapp_internal_junk(f)) {
+                ++skipped_internal;
+                continue;
+            }
             const std::string low = to_lower(f.rel_path);
             const std::string nm_low = to_lower(f.name);
-            if (nm_low.starts_with(".") || nm_low.ends_with(".crypt15") || nm_low.ends_with(".nomedia")) continue;
-            if (low.find("databases/") != std::string::npos || low.find("backups/") != std::string::npos) continue;
             if (!include_sent && low.find("/sent/") != std::string::npos) continue;
             if (skip_stickers && (low.find("stickers") != std::string::npos || nm_low.ends_with(".was") || nm_low.starts_with("stk-"))) continue;
             candidates.push_back(f);
         }
+    }
+    if (logger && skipped_internal > 0) {
+        logger->debug("Filtered out " + std::to_string(skipped_internal) +
+                      " WhatsApp internal/cache/0-byte/DB files before indexing.");
     }
 
     const int total = static_cast<int>(candidates.size());
@@ -764,6 +820,15 @@ IndexSummary index_google_drive_master(
     }
     flush_batch();
 
+    if (!(stop_flag && stop_flag->load()) && !candidates.empty()) {
+        std::set<std::string> valid_keys;
+        for (const auto& f : candidates) valid_keys.insert("drive:" + f.id);
+        const int pruned = db.prune_stale_rows(valid_keys);
+        if (pruned > 0 && logger) {
+            logger->info("Pruned " + std::to_string(pruned) + " stale duplicate / internal-cache rows from local DB.");
+        }
+    }
+
     if (cfg.value("auto_refile_pending", true) && !(stop_flag && stop_flag->load())) {
         reresolve_db_rows_locally(db, media_index, logger, stop_flag);
     }
@@ -792,6 +857,11 @@ int reresolve_pending_metadata(const nlohmann::json& cfg,
             if (!entry.is_regular_file()) continue;
             const std::string nm = to_lower(entry.path().filename().string());
             if (!nm.ends_with(".sqlite")) continue;
+            if (nm.find("increment") != std::string::npos) {
+                if (logger) logger->debug("Skipping & removing incremental delta SQLite: " + entry.path().filename().string());
+                std::filesystem::remove(entry.path(), ec);
+                continue;
+            }
             if (nm.find("wa") != std::string::npos) wa_files.push_back(entry.path());
             else if (nm.find("msgstore") != std::string::npos) msg_files.push_back(entry.path());
         }

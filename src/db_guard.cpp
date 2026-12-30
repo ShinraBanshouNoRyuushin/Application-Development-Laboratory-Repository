@@ -530,6 +530,37 @@ void ProtectedDatabase::upsert_synced_files_batch(const std::vector<SyncedFileRo
     sqlite3_close(conn);
 }
 
+int ProtectedDatabase::prune_stale_rows(const std::set<std::string>& valid_keys) {
+    if (valid_keys.empty()) return 0;
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    sqlite3* conn = open_connection();
+    std::vector<std::string> to_delete;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(conn, "SELECT file_key FROM synced_files;", -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char* p = sqlite3_column_text(st, 0);
+            const std::string k = p ? std::string(reinterpret_cast<const char*>(p)) : std::string{};
+            if (!valid_keys.contains(k)) to_delete.push_back(k);
+        }
+        sqlite3_finalize(st);
+    }
+    if (!to_delete.empty()) {
+        exec_sql(conn, "BEGIN TRANSACTION;");
+        sqlite3_stmt* del = nullptr;
+        if (sqlite3_prepare_v2(conn, "DELETE FROM synced_files WHERE file_key = ?;", -1, &del, nullptr) == SQLITE_OK) {
+            for (const auto& k : to_delete) {
+                sqlite3_reset(del);
+                sqlite3_bind_text(del, 1, k.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(del);
+            }
+            sqlite3_finalize(del);
+        }
+        exec_sql(conn, "COMMIT;");
+    }
+    sqlite3_close(conn);
+    return static_cast<int>(to_delete.size());
+}
+
 void ProtectedDatabase::upsert_pulled_remote(const PulledRemoteRow& row) {
     std::lock_guard<std::recursive_mutex> lock(mu_);
     append_tx("upsert_pulled_remote", {

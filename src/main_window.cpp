@@ -411,9 +411,13 @@ void DriveFolderPickerDialog::accept_selection() {
 
 MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
     : QMainWindow(parent), cfg_(std::move(cfg)), self_test_mode_(self_test_mode) {
-    const auto log_path = get_local_cache_dir(cfg_) / "vault_studio.log";
+    const auto logs_dir = (self_test_mode_ ? get_local_cache_dir(cfg_) : get_app_base_dir()) / "logs";
+    std::error_code lec;
+    std::filesystem::create_directories(logs_dir, lec);
+    const QString ts_tag = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+    session_log_path_ = logs_dir / ("wvs_" + ts_tag.toStdString() + ".log");
     const LogLevel init_lvl = parse_log_level(cfg_.value("log_level", "INFO"));
-    logger_ = std::make_unique<TraceLogger>(log_path, [this](const std::string& lvl, const std::string& msg) {
+    logger_ = std::make_unique<TraceLogger>(session_log_path_, [this](const std::string& lvl, const std::string& msg) {
         emit log_emitted(QString::fromStdString(lvl), QString::fromStdString(msg));
     }, init_lvl);
 
@@ -499,6 +503,7 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
     refresh_explorer();
     refresh_contacts();
     update_cloud_badge();
+    logger_->info("Session log file: " + session_log_path_.string());
 }
 
 MainWindow::~MainWindow() {
@@ -582,10 +587,18 @@ QWidget* MainWindow::build_dashboard_tab() {
     btn_stop_->setEnabled(false);
     connect(btn_stop_, &QPushButton::clicked, this, &MainWindow::stop_sync);
 
+    auto* btn_logs = new QPushButton("Open Logs Folder", w);
+    connect(btn_logs, &QPushButton::clicked, this, [this]() {
+        const auto d = session_log_path_.parent_path();
+        std::error_code ec;
+        std::filesystem::create_directories(d, ec);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(d.string())));
+    });
     btn_row->addWidget(btn_sync_);
     btn_row->addWidget(btn_refile_);
     btn_row->addWidget(btn_stop_);
     btn_row->addStretch(1);
+    btn_row->addWidget(btn_logs);
     lay->addLayout(btn_row);
 
     auto* prog_row = new QHBoxLayout();
