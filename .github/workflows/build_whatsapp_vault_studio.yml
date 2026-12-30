@@ -1,0 +1,97 @@
+name: "WhatsApp Vault Studio v3.0.0 — Win64 Build & Self-Test"
+
+on:
+  push:
+    branches:
+      - whatsapp-vault-studio
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: whatsapp-vault-studio-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-win64:
+    name: "Build & Verify WhatsAppVaultStudio.exe (Win64)"
+    runs-on: windows-latest
+    steps:
+      - name: Checkout whatsapp-vault-studio
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install PySide6 wa-crypt-tools pyinstaller
+
+      - name: Syntax & Icon Check
+        shell: pwsh
+        run: |
+          python -m py_compile app_src/trace_logger.py app_src/db_guard.py app_src/gdrive_client.py app_src/vault_engine.py app_src/whatsapp_vault_gui.py
+          if (-not (Test-Path "app_src/app_icon.ico")) {
+            python app_src/gen_icon.py
+          }
+          Write-Host "PY_COMPILE_OK"
+
+      - name: Build WhatsAppVaultStudio.exe (PyInstaller OneFile)
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --onefile --windowed `
+            --name WhatsAppVaultStudio `
+            --icon app_src/app_icon.ico `
+            --add-data "app_src/app_icon.ico;." `
+            --paths app_src `
+            --distpath dist_v300 `
+            --workpath build_v300 `
+            app_src/whatsapp_vault_gui.py
+
+      - name: Run Offscreen Self-Test & Visual Capture
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $exe = Resolve-Path "dist_v300/WhatsAppVaultStudio.exe"
+          $log = Join-Path (Get-Location) "dist_v300/self_test_v300.log"
+          $shot = Join-Path (Get-Location) "dist_v300/lbbdsa_v300_dashboard.png"
+          $p = Start-Process -FilePath $exe -ArgumentList "--self-test `"$log`" --screenshot `"$shot`"" -Wait -PassThru -NoNewWindow
+          Get-Content $log -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) {
+            throw "Self-test failed with exit code $($p.ExitCode)"
+          }
+          Get-Process -Name "WhatsAppVaultStudio" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+      - name: Compute SHA256SUMS.txt & Step Summary
+        shell: pwsh
+        run: |
+          $exe = Get-Item "dist_v300/WhatsAppVaultStudio.exe"
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          "$hash  WhatsAppVaultStudio.exe" | Out-File -FilePath "dist_v300/SHA256SUMS.txt" -Encoding ascii
+          Write-Host "BYTES=$($exe.Length)"
+          Write-Host "SHA256=$hash"
+          @"
+          ## WhatsApp Vault Studio v3.0.0 — Win64 Build Summary
+          - **Executable:** \`WhatsAppVaultStudio.exe\`
+          - **Size:** \`$($exe.Length)\` bytes
+          - **SHA-256:** \`$hash\`
+          - **Self-Test:** \`PASS\` (exit code 0)
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload Verified Binary & Proof Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: WhatsAppVaultStudio_v3.0.0_Win64
+          path: |
+            dist_v300/WhatsAppVaultStudio.exe
+            dist_v300/SHA256SUMS.txt
+            dist_v300/self_test_v300.log
+            dist_v300/lbbdsa_v300_dashboard.png
+          if-no-files-found: error
+          retention-days: 30
