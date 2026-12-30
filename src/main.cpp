@@ -9,6 +9,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 
+#include <sqlite3.h>
 #include "db_guard.hpp"
 #include "gdrive_client.hpp"
 #include "main_window.hpp"
@@ -101,6 +102,35 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
             throw std::runtime_error("Data lost after ProtectedDatabase heal");
         }
         lines.push_back("DB_GUARD_HEAL_OK: " + heal.detail);
+
+        // 2b. Legacy v2.x vault_index.sqlite Migration Test (missing month, file_key, drive_file_id, etc.)
+        {
+            const auto leg_dir = tmp / "_legacy_state";
+            std::filesystem::create_directories(leg_dir, ec);
+            sqlite3* lconn = nullptr;
+            if (sqlite3_open((leg_dir / "vault_index.sqlite").string().c_str(), &lconn) != SQLITE_OK) {
+                throw std::runtime_error("Failed to create legacy sqlite for migration test");
+            }
+            const char* legacy_ddl =
+                "CREATE TABLE synced_files (id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT, chat TEXT, category TEXT, size INTEGER);"
+                "INSERT INTO synced_files (filename, chat, category, size) VALUES ('IMG-LEGACY.jpg', 'LegacyChat', 'Images', 12345);";
+            char* lerr = nullptr;
+            if (sqlite3_exec(lconn, legacy_ddl, nullptr, nullptr, &lerr) != SQLITE_OK) {
+                std::string m = lerr ? lerr : "legacy ddl failed";
+                if (lerr) sqlite3_free(lerr);
+                sqlite3_close(lconn);
+                throw std::runtime_error(m);
+            }
+            sqlite3_close(lconn);
+
+            wvs::ProtectedDatabase leg_db(leg_dir);
+            leg_db.upsert_synced_file(sample);
+            const auto leg_rows = leg_db.query_explorer_files();
+            if (leg_rows.size() != 2) {
+                throw std::runtime_error("Legacy migration expected 2 rows, got " + std::to_string(leg_rows.size()));
+            }
+            lines.push_back("LEGACY_V2_MIGRATION_OK: preserved legacy row + upserted v3 row (2 total)");
+        }
 
         // 3. Offscreen Qt6 GUI + All 4 Tabs + Anti-Cutoff SpinBox Check + Multi-Tab Visual Capture
         QApplication app(argc, argv);

@@ -212,14 +212,35 @@ void ensure_state_schema(sqlite3* conn) {
              "source TEXT DEFAULT '',"
              "updated_at TEXT DEFAULT '');");
 
-    std::set<std::string> cols;
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(conn, "PRAGMA table_info(synced_files);", -1, &st, nullptr) == SQLITE_OK) {
-        while (sqlite3_step(st) == SQLITE_ROW) cols.insert(col_text(st, 1));
-        sqlite3_finalize(st);
-    }
-    const std::vector<std::pair<std::string, std::string>> migrations = {
-        {"timestamp_ms", "INTEGER DEFAULT 0"}, {"date_time", "TEXT DEFAULT ''"},
+    auto get_cols = [&](const char* tbl) -> std::set<std::string> {
+        std::set<std::string> out;
+        sqlite3_stmt* st = nullptr;
+        const std::string pragma = std::string("PRAGMA table_info(") + tbl + ");";
+        if (sqlite3_prepare_v2(conn, pragma.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) out.insert(col_text(st, 1));
+            sqlite3_finalize(st);
+        }
+        return out;
+    };
+
+    auto migrate_table = [&](const char* tbl, const std::vector<std::pair<std::string, std::string>>& defs) {
+        auto existing = get_cols(tbl);
+        for (const auto& [name, def] : defs) {
+            if (!existing.contains(name)) {
+                exec_sql(conn, (std::string("ALTER TABLE ") + tbl + " ADD COLUMN " + name + " " + def + ";").c_str());
+                existing.insert(name);
+            }
+        }
+        return existing;
+    };
+
+    // Migrate every column of synced_files (including core v2->v3 columns like month, file_key, rel_path, etc.)
+    const auto synced_cols = migrate_table("synced_files", {
+        {"file_key", "TEXT DEFAULT ''"},       {"rel_path", "TEXT DEFAULT ''"},
+        {"file_name", "TEXT DEFAULT ''"},      {"chat_id", "TEXT DEFAULT ''"},
+        {"chat_name", "TEXT DEFAULT ''"},      {"category", "TEXT DEFAULT ''"},
+        {"month", "TEXT DEFAULT ''"},          {"timestamp_ms", "INTEGER DEFAULT 0"},
+        {"date_time", "TEXT DEFAULT ''"},      {"size_bytes", "INTEGER DEFAULT 0"},
         {"direction", "TEXT DEFAULT ''"},      {"sender_jid", "TEXT DEFAULT ''"},
         {"mime_type", "TEXT DEFAULT ''"},      {"caption", "TEXT DEFAULT ''"},
         {"media_hash", "TEXT DEFAULT ''"},     {"message_id", "TEXT DEFAULT ''"},
@@ -228,13 +249,49 @@ void ensure_state_schema(sqlite3* conn) {
         {"drive_md5", "TEXT DEFAULT ''"},      {"drive_web_link", "TEXT DEFAULT ''"},
         {"drive_parent_id", "TEXT DEFAULT ''"},{"local_path", "TEXT DEFAULT ''"},
         {"updated_at", "TEXT DEFAULT ''"},
-    };
-    for (const auto& [name, def] : migrations) {
-        if (!cols.contains(name)) {
-            exec_sql(conn, ("ALTER TABLE synced_files ADD COLUMN " + name + " " + def + ";").c_str());
-        }
-    }
+    });
 
+    // Non-destructively backfill from legacy v2.x column names if present
+    if (synced_cols.contains("filename")) {
+        exec_sql(conn, "UPDATE synced_files SET file_name = filename WHERE (file_name IS NULL OR file_name = '') AND filename IS NOT NULL AND filename != '';");
+    }
+    if (synced_cols.contains("chat")) {
+        exec_sql(conn, "UPDATE synced_files SET chat_name = chat WHERE (chat_name IS NULL OR chat_name = '') AND chat IS NOT NULL AND chat != '';");
+    }
+    if (synced_cols.contains("size")) {
+        exec_sql(conn, "UPDATE synced_files SET size_bytes = size WHERE (size_bytes IS NULL OR size_bytes = 0) AND size IS NOT NULL AND size > 0;");
+    }
+    if (synced_cols.contains("vault_path")) {
+        exec_sql(conn, "UPDATE synced_files SET rel_path = vault_path WHERE (rel_path IS NULL OR rel_path = '') AND vault_path IS NOT NULL AND vault_path != '';");
+    }
+    if (synced_cols.contains("dest_path")) {
+        exec_sql(conn, "UPDATE synced_files SET local_path = dest_path WHERE (local_path IS NULL OR local_path = '') AND dest_path IS NOT NULL AND dest_path != '';");
+    }
+    // Guarantee non-empty unique file_key for legacy rows before creating UNIQUE index for ON CONFLICT(file_key)
+    exec_sql(conn, "UPDATE synced_files SET file_key = COALESCE(NULLIF(drive_file_id, ''), NULLIF(rel_path, ''), 'legacy:' || rowid) WHERE file_key IS NULL OR file_key = '';");
+    exec_sql(conn, "UPDATE synced_files SET file_key = file_key || '#' || rowid WHERE rowid NOT IN (SELECT MIN(rowid) FROM synced_files GROUP BY file_key);");
+    exec_sql(conn, "UPDATE synced_files SET month = substr(date_time, 1, 7) WHERE (month IS NULL OR month = '') AND length(date_time) >= 7;");
+
+    // Migrate pulled_remote & contacts_lid in case of legacy schemas
+    migrate_table("pulled_remote", {
+        {"remote_id", "TEXT DEFAULT ''"},      {"remote_path", "TEXT DEFAULT ''"},
+        {"md5", "TEXT DEFAULT ''"},            {"size_bytes", "INTEGER DEFAULT 0"},
+        {"modified_time", "TEXT DEFAULT ''"},  {"synced_at", "TEXT DEFAULT ''"},
+    });
+    exec_sql(conn, "UPDATE pulled_remote SET remote_id = COALESCE(NULLIF(remote_path, ''), 'legacy_remote:' || rowid) WHERE remote_id IS NULL OR remote_id = '';");
+    exec_sql(conn, "UPDATE pulled_remote SET remote_id = remote_id || '#' || rowid WHERE rowid NOT IN (SELECT MIN(rowid) FROM pulled_remote GROUP BY remote_id);");
+
+    migrate_table("contacts_lid", {
+        {"jid", "TEXT DEFAULT ''"},            {"display_name", "TEXT DEFAULT ''"},
+        {"phone", "TEXT DEFAULT ''"},          {"lid", "TEXT DEFAULT ''"},
+        {"source", "TEXT DEFAULT ''"},         {"updated_at", "TEXT DEFAULT ''"},
+    });
+    exec_sql(conn, "UPDATE contacts_lid SET jid = 'legacy_jid:' || rowid WHERE jid IS NULL OR jid = '';");
+    exec_sql(conn, "UPDATE contacts_lid SET jid = jid || '#' || rowid WHERE rowid NOT IN (SELECT MIN(rowid) FROM contacts_lid GROUP BY jid);");
+
+    exec_sql(conn, "CREATE UNIQUE INDEX IF NOT EXISTS idx_synced_file_key_u ON synced_files(file_key);");
+    exec_sql(conn, "CREATE UNIQUE INDEX IF NOT EXISTS idx_pulled_remote_id_u ON pulled_remote(remote_id);");
+    exec_sql(conn, "CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_lid_jid_u ON contacts_lid(jid);");
     exec_sql(conn, "CREATE INDEX IF NOT EXISTS idx_synced_chat ON synced_files(chat_name);");
     exec_sql(conn, "CREATE INDEX IF NOT EXISTS idx_synced_month ON synced_files(month);");
     exec_sql(conn, "CREATE INDEX IF NOT EXISTS idx_synced_filename ON synced_files(file_name);");
