@@ -68,10 +68,14 @@ jobs:
           done
           echo "Bundled DLL count: $(ls -1 "$DIST"/*.dll | wc -l)"
           '@
-          $script | Set-Content -Path "bundle_dlls.sh" -Encoding ascii -NoNewline
+          $scriptLf = $script -replace "`r`n", "`n"
+          $scriptPath = Join-Path (Get-Location) "bundle_dlls.sh"
+          [System.IO.File]::WriteAllText($scriptPath, $scriptLf, [System.Text.Encoding]::ASCII)
+          $env:CHERE_INVOKING = "1"
+          $env:MSYSTEM = "UCRT64"
           & "C:\msys64\usr\bin\bash.exe" -lc "bash ./bundle_dlls.sh"
           if ($LASTEXITCODE -ne 0) { throw "DLL bundling failed" }
-          Remove-Item "bundle_dlls.sh" -Force -ErrorAction SilentlyContinue
+          Remove-Item $scriptPath -Force -ErrorAction SilentlyContinue
 
       - name: Run Clean-Room Offscreen Self-Test & 4-Tab Visual Capture
         shell: pwsh
