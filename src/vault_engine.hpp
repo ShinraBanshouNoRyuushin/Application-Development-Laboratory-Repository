@@ -17,12 +17,13 @@
 
 namespace wvs {
 
-struct SyncSummary {
+struct IndexSummary {
     bool cancelled = false;
     int total = 0;
-    int copied = 0;
-    int skipped = 0;
+    int indexed = 0;
+    int unchanged = 0;
     int errors = 0;
+    int databases_processed = 0;
 };
 
 struct MediaIndexEntry {
@@ -62,21 +63,24 @@ std::string detect_category(const std::string& rel_path, const std::string& file
 
 std::map<std::string, std::string> load_wa_contacts_map(const std::filesystem::path& wa_db_path,
                                                         const nlohmann::json& custom_map);
-std::map<std::string, MediaIndexEntry> build_msgstore_media_index(const std::filesystem::path& msgstore_path,
-                                                                  const std::map<std::string, std::string>& contacts_map,
-                                                                  TraceLogger* logger = nullptr);
+void merge_msgstore_media_index(const std::filesystem::path& msgstore_path,
+                                const std::map<std::string, std::string>& contacts_map,
+                                std::map<std::string, MediaIndexEntry>& idx,
+                                TraceLogger* logger = nullptr);
 
-SyncSummary sync_google_drive_vault(
+// Read-only Master Folder indexer -> populates perpetual Anti-Corruption DB (zero media duplication, zero DB archiving)
+IndexSummary index_google_drive_master(
     const nlohmann::json& cfg,
     TraceLogger* logger = nullptr,
     std::function<void(int done, int total, const std::string& msg, double eta_sec)> progress_cb = nullptr,
     const std::atomic<bool>* stop_flag = nullptr,
     const std::filesystem::path& base_dir = {});
 
-int recategorize_google_drive_vault(const nlohmann::json& cfg,
-                                    TraceLogger* logger = nullptr,
-                                    const std::atomic<bool>* stop_flag = nullptr,
-                                    const std::filesystem::path& base_dir = {});
+// Purely local DB metadata re-resolution from all decrypted msgstore/wa DBs (zero Drive mutations)
+int reresolve_pending_metadata(const nlohmann::json& cfg,
+                               TraceLogger* logger = nullptr,
+                               const std::atomic<bool>* stop_flag = nullptr,
+                               const std::filesystem::path& base_dir = {});
 
 std::filesystem::path download_drive_file_for_preview(const nlohmann::json& cfg,
                                                       const std::string& drive_file_id,

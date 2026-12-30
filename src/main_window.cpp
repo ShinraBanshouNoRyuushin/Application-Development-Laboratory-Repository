@@ -417,7 +417,7 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
         btn_stop_->setEnabled(false);
         progress_bar_->setValue(100);
         eta_label_->setText("ETA: Done");
-        status_lbl_->setText(QString("Sync complete — copied: %1, skipped: %2, errors: %3").arg(copied).arg(skipped).arg(errors));
+        status_lbl_->setText(QString("Index complete — new: %1, unchanged: %2, errors: %3 (zero Drive duplication)").arg(copied).arg(skipped).arg(errors));
         logger_->success(status_lbl_->text().toStdString());
         refresh_dashboard_stats();
         refresh_explorer();
@@ -429,13 +429,13 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
         btn_refile_->setEnabled(true);
         btn_stop_->setEnabled(false);
         eta_label_->setText("ETA: --");
-        status_lbl_->setText("Sync failed: " + err);
+        status_lbl_->setText("Index failed: " + err);
         logger_->error(err.toStdString());
     }, Qt::QueuedConnection);
     connect(this, &MainWindow::refile_finished_emitted, this, [this](int moved) {
         worker_running_ = false;
         btn_refile_->setEnabled(true);
-        logger_->success("Refile complete: " + std::to_string(moved) + " files moved server-side.");
+        logger_->success("Re-resolve complete: " + std::to_string(moved) + " pending database records enriched locally.");
         refresh_explorer();
     }, Qt::QueuedConnection);
     connect(this, &MainWindow::refile_failed_emitted, this, [this](const QString& err) {
@@ -503,7 +503,7 @@ void MainWindow::setup_tray() {
     tray_ = new QSystemTrayIcon(app_icon_, this);
     auto* menu = new QMenu(this);
     menu->addAction("Open WhatsApp Vault Studio", this, &QWidget::showNormal);
-    menu->addAction("Sync Google Drive Now", this, &MainWindow::start_sync);
+    menu->addAction("Scan && Index Master Folder", this, &MainWindow::start_sync);
     menu->addSeparator();
     menu->addAction("Quit", qApp, &QApplication::quit);
     tray_->setContextMenu(menu);
@@ -529,7 +529,7 @@ void MainWindow::build_ui() {
     main_lay->addLayout(hdr);
 
     tabs_ = new QTabWidget(this);
-    tabs_->addTab(build_dashboard_tab(), "Dashboard && Sync");
+    tabs_->addTab(build_dashboard_tab(), "Dashboard && Index");
     tabs_->addTab(build_explorer_tab(), "Vault Explorer");
     tabs_->addTab(build_contacts_tab(), "Contacts && LID Mapper");
     tabs_->addTab(build_settings_tab(), "Settings && Google Drive");
@@ -553,11 +553,11 @@ QWidget* MainWindow::build_dashboard_tab() {
     lay->addLayout(cards);
 
     auto* btn_row = new QHBoxLayout();
-    btn_sync_ = new QPushButton("Sync Google Drive Now", w);
+    btn_sync_ = new QPushButton("Scan && Index Master Folder", w);
     btn_sync_->setObjectName("PrimaryBtn");
     connect(btn_sync_, &QPushButton::clicked, this, &MainWindow::start_sync);
 
-    btn_refile_ = new QPushButton("Recategorize / Refile Pending", w);
+    btn_refile_ = new QPushButton("Re-Resolve Pending Metadata", w);
     connect(btn_refile_, &QPushButton::clicked, this, &MainWindow::start_recategorize);
 
     btn_stop_ = new QPushButton("Stop", w);
@@ -583,7 +583,7 @@ QWidget* MainWindow::build_dashboard_tab() {
     prog_row->addWidget(eta_label_);
     lay->addLayout(prog_row);
 
-    status_lbl_ = new QLabel("Ready for Cloud-to-Cloud Google Drive sync (C++23 native engine, zero media download bandwidth).", w);
+    status_lbl_ = new QLabel("Ready — Read-only Master Folder indexer (zero media duplication, perpetual anti-corruption database).", w);
     status_lbl_->setStyleSheet("color: #94a3b8;");
     lay->addWidget(status_lbl_);
 
@@ -732,22 +732,22 @@ QWidget* MainWindow::build_settings_tab() {
     lay->addWidget(g_oauth);
 
     // 2. Drive folders
-    auto* g_folders = new QGroupBox("Google Drive Cloud Folders (FolderSync Source -> Organized Vault)", container);
+    auto* g_folders = new QGroupBox("Google Drive Folders (Read-Only Master Source -> Database-Only Vault)", container);
     auto* fl_f = new QGridLayout(g_folders);
     ed_src_folder_ = new QLineEdit(QString::fromStdString(cfg_.value("gdrive_source_folder_id", "")), g_folders);
-    ed_src_folder_->setPlaceholderText("Google Drive Folder ID or URL for FolderSync Master WhatsApp folder");
+    ed_src_folder_->setPlaceholderText("Google Drive Folder ID or URL for FolderSync Master WhatsApp folder (read-only)");
     auto* btn_b_src = new QPushButton("Browse Drive...", g_folders);
     connect(btn_b_src, &QPushButton::clicked, this, [this]() { browse_drive_folder(true); });
 
     ed_vault_folder_ = new QLineEdit(QString::fromStdString(cfg_.value("gdrive_vault_folder_id", "")), g_folders);
-    ed_vault_folder_->setPlaceholderText("Google Drive Folder ID or URL for Organized Vault Root");
+    ed_vault_folder_->setPlaceholderText("Optional: Google Drive Folder ID for Database-Only Vault (stores ONLY SQLite + txlog)");
     auto* btn_b_vault = new QPushButton("Browse Drive...", g_folders);
     connect(btn_b_vault, &QPushButton::clicked, this, [this]() { browse_drive_folder(false); });
 
-    fl_f->addWidget(new QLabel("FolderSync Source Folder:", g_folders), 0, 0);
+    fl_f->addWidget(new QLabel("FolderSync Master Folder:", g_folders), 0, 0);
     fl_f->addWidget(ed_src_folder_, 0, 1);
     fl_f->addWidget(btn_b_src, 0, 2);
-    fl_f->addWidget(new QLabel("Organized Vault Root:", g_folders), 1, 0);
+    fl_f->addWidget(new QLabel("Database-Only Vault Folder:", g_folders), 1, 0);
     fl_f->addWidget(ed_vault_folder_, 1, 1);
     fl_f->addWidget(btn_b_vault, 1, 2);
     lay->addWidget(g_folders);
@@ -785,23 +785,21 @@ QWidget* MainWindow::build_settings_tab() {
     lay->addWidget(g_local);
 
     // 4. Options & Anti-Corruption
-    auto* g_opts = new QGroupBox("Sync Filters, Anti-Corruption Database && Elevation", container);
+    auto* g_opts = new QGroupBox("Indexing Filters, Anti-Corruption Database && Elevation", container);
     auto* gl_o = new QGridLayout(g_opts);
-    chk_media_ = new QCheckBox("Sync Media (Images, Videos, Documents, Audio)", g_opts);
+    chk_media_ = new QCheckBox("Index Media Files (Read-Only, Zero Duplication)", g_opts);
     chk_media_->setChecked(cfg_.value("sync_media", true));
-    chk_dbs_ = new QCheckBox("Sync Databases (msgstore.db.crypt15)", g_opts);
+    chk_dbs_ = new QCheckBox("Decrypt All msgstore*.db.crypt15 (Perpetual History)", g_opts);
     chk_dbs_->setChecked(cfg_.value("sync_databases", true));
-    chk_wa_ = new QCheckBox("Sync wa.db.crypt15 (Auto-resolve Contact Names)", g_opts);
+    chk_wa_ = new QCheckBox("Decrypt wa*.db.crypt15 (Auto-resolve Contact Names)", g_opts);
     chk_wa_->setChecked(cfg_.value("sync_wa_db", true));
-    chk_keep_db_ = new QCheckBox("Keep older Databases in _Database_Archive (never overwrite)", g_opts);
-    chk_keep_db_->setChecked(cfg_.value("keep_db_archive", true));
     chk_sent_ = new QCheckBox("Include 'Sent' subfolder", g_opts);
     chk_sent_->setChecked(cfg_.value("include_sent_folder", true));
     chk_stickers_ = new QCheckBox("Skip WhatsApp Stickers (STK-* / .was)", g_opts);
     chk_stickers_->setChecked(cfg_.value("skip_stickers", false));
-    chk_refile_ = new QCheckBox("Auto-refile _Pending_Next_Backup && renamed chats", g_opts);
+    chk_refile_ = new QCheckBox("Auto-resolve _Pending_Next_Backup && renamed chats", g_opts);
     chk_refile_->setChecked(cfg_.value("auto_refile_pending", true));
-    chk_auto_sync_ = new QCheckBox("Background Cloud Auto-Sync", g_opts);
+    chk_auto_sync_ = new QCheckBox("Background Auto-Index Timer", g_opts);
     chk_auto_sync_->setChecked(cfg_.value("cloud_auto_sync", false));
     chk_admin_ = new QCheckBox("Always launch as Administrator (UAC)", g_opts);
     chk_admin_->setChecked(cfg_.value("always_admin", false));
@@ -809,12 +807,11 @@ QWidget* MainWindow::build_settings_tab() {
     gl_o->addWidget(chk_media_, 0, 0);
     gl_o->addWidget(chk_dbs_, 0, 1);
     gl_o->addWidget(chk_wa_, 1, 0);
-    gl_o->addWidget(chk_keep_db_, 1, 1);
-    gl_o->addWidget(chk_sent_, 2, 0);
-    gl_o->addWidget(chk_stickers_, 2, 1);
-    gl_o->addWidget(chk_refile_, 3, 0);
-    gl_o->addWidget(chk_auto_sync_, 3, 1);
-    gl_o->addWidget(chk_admin_, 4, 0);
+    gl_o->addWidget(chk_sent_, 1, 1);
+    gl_o->addWidget(chk_stickers_, 2, 0);
+    gl_o->addWidget(chk_refile_, 2, 1);
+    gl_o->addWidget(chk_auto_sync_, 3, 0);
+    gl_o->addWidget(chk_admin_, 3, 1);
 
     auto* spin_row = new QHBoxLayout();
     spin_row->setSpacing(14);
@@ -831,7 +828,7 @@ QWidget* MainWindow::build_settings_tab() {
     auto* btn_heal = new QPushButton("Verify && Heal Databases", g_opts);
     connect(btn_heal, &QPushButton::clicked, this, &MainWindow::verify_and_heal_db);
 
-    spin_row->addWidget(new QLabel("Auto-Sync Interval (min):", g_opts));
+    spin_row->addWidget(new QLabel("Auto-Index Interval (min):", g_opts));
     spin_row->addWidget(sp_interval_);
     spin_row->addWidget(new QLabel("Cloud Workers:", g_opts));
     spin_row->addWidget(sp_workers_);
@@ -1146,7 +1143,7 @@ void MainWindow::browse_drive_folder(bool is_source) {
         QMessageBox::information(this, "Authorize First", "Please authorize Google Drive before browsing Drive folders.");
         return;
     }
-    DriveFolderPickerDialog dlg(cfg_, is_source ? "Select FolderSync Source Folder" : "Select Organized Vault Root", this);
+    DriveFolderPickerDialog dlg(cfg_, is_source ? "Select FolderSync Master Folder (Read-Only)" : "Select Database-Only Vault Folder (Optional)", this);
     if (dlg.exec() == QDialog::Accepted && !dlg.selected_id().empty()) {
         if (is_source) {
             ed_src_folder_->setText(QString::fromStdString(dlg.selected_id()));
@@ -1205,7 +1202,6 @@ void MainWindow::save_settings_from_ui(bool silent) {
     cfg_["sync_media"] = chk_media_->isChecked();
     cfg_["sync_databases"] = chk_dbs_->isChecked();
     cfg_["sync_wa_db"] = chk_wa_->isChecked();
-    cfg_["keep_db_archive"] = chk_keep_db_->isChecked();
     cfg_["include_sent_folder"] = chk_sent_->isChecked();
     cfg_["skip_stickers"] = chk_stickers_->isChecked();
     cfg_["auto_refile_pending"] = chk_refile_->isChecked();
@@ -1233,14 +1229,14 @@ void MainWindow::start_sync() {
     auto cfg_copy = cfg_;
     std::thread([this, cfg_copy]() {
         try {
-            const auto res = sync_google_drive_vault(
+            const auto res = index_google_drive_master(
                 cfg_copy,
                 logger_.get(),
                 [this](int d, int t, const std::string& msg, double eta) {
                     emit sync_progress_emitted(d, t, QString::fromStdString(msg), eta);
                 },
                 &stop_flag_);
-            emit sync_finished_emitted(res.cancelled, res.copied, res.skipped, res.errors);
+            emit sync_finished_emitted(res.cancelled, res.indexed, res.unchanged, res.errors);
         } catch (const std::exception& exc) {
             emit sync_failed_emitted(QString::fromUtf8(exc.what()));
         }
@@ -1255,7 +1251,7 @@ void MainWindow::start_recategorize() {
     auto cfg_copy = cfg_;
     std::thread([this, cfg_copy]() {
         try {
-            const int moved = recategorize_google_drive_vault(cfg_copy, logger_.get(), &stop_flag_);
+            const int moved = reresolve_pending_metadata(cfg_copy, logger_.get(), &stop_flag_);
             emit refile_finished_emitted(moved);
         } catch (const std::exception& exc) {
             emit refile_failed_emitted(QString::fromUtf8(exc.what()));

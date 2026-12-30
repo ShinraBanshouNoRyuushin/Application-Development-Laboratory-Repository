@@ -34,7 +34,7 @@
 namespace wvs {
 
 inline constexpr const char* kAppName = "WhatsApp Vault Studio";
-inline constexpr const char* kAppVersion = "3.0.0-cpp23";
+inline constexpr const char* kAppVersion = "3.1.0-cpp23";
 
 const char* dark_stylesheet();
 QString format_bytes_q(std::int64_t bytes);
@@ -185,7 +185,6 @@ private:
     QCheckBox* chk_media_ = nullptr;
     QCheckBox* chk_dbs_ = nullptr;
     QCheckBox* chk_wa_ = nullptr;
-    QCheckBox* chk_keep_db_ = nullptr;
     QCheckBox* chk_sent_ = nullptr;
     QCheckBox* chk_stickers_ = nullptr;
     QCheckBox* chk_refile_ = nullptr;
