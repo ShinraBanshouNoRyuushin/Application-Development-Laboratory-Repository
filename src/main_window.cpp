@@ -983,7 +983,7 @@ QWidget* MainWindow::build_settings_tab() {
     sp_interval_->setRange(1, 1440);
     sp_interval_->setValue(cfg_.value("cloud_sync_interval_minutes", 15));
     sp_interval_->setMinimumHeight(32);
-    connect(sp_interval_, QOverload<int>::of(&QSpinBox::valueChanged, this, [this](int) { save_settings_from_ui(true); });
+    connect(sp_interval_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { save_settings_from_ui(true); });
 
     settings_sync_status_lbl_ = new QLabel("Background Auto-Sync is disabled.", g_tray);
     settings_sync_status_lbl_->setStyleSheet("color: #94a3b8; font-weight: 600;");

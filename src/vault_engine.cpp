@@ -590,7 +590,7 @@ static std::vector<std::string> split_csv_line(const std::string& line) {
         } else {
             if (c == '"') in_q = true;
             else if (c == ',') { out.push_back(cur); cur.clear(); }
-            else if (c != '') cur.push_back(c);
+            else if (c != '\r') cur.push_back(c);
         }
     }
     out.push_back(cur);
@@ -616,7 +616,7 @@ std::map<std::string, std::string> parse_contacts_file(const std::filesystem::pa
             cur_phones.clear();
         };
         while (std::getline(f, line)) {
-            if (!line.empty() && line.back() == '') line.pop_back();
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             const std::string low = to_lower(line);
             if (low == "begin:vcard") {
                 cur_name.clear();
@@ -720,7 +720,7 @@ std::vector<NotifMediaEvent> load_notif_events_file(const std::filesystem::path&
     std::string line;
     bool first_line = true;
     while (std::getline(f, line)) {
-        if (!line.empty() && line.back() == '') line.pop_back();
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         if (ext == ".csv") {
             if (first_line && to_lower(line).find("chat") != std::string::npos) { first_line = false; continue; }

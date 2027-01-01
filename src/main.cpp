@@ -209,12 +209,7 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
             const auto vcf_p = tmp / "contacts.vcf";
             {
                 std::ofstream vf(vcf_p);
-                vf << "BEGIN:VCARD
-VERSION:3.0
-FN:Rahul Sen
-TEL;TYPE=CELL:+91 76768-91678
-END:VCARD
-";
+                vf << "BEGIN:VCARD\nVERSION:3.0\nFN:Rahul Sen\nTEL;TYPE=CELL:+91 76768-91678\nEND:VCARD\n";
             }
             const auto parsed_vcf = wvs::parse_contacts_file(vcf_p);
             if (!parsed_vcf.contains("917676891678") || parsed_vcf.at("917676891678") != "Rahul Sen") {
@@ -225,8 +220,7 @@ END:VCARD
             const auto nf_p = tmp / "wvs_notif_events.jsonl";
             {
                 std::ofstream nf(nf_p);
-                nf << R"({"ts_ms":1798761500000,"chat":"TIU-STUDENTS","sender":"Rahul","category":"Videos","text":"🎥 Video"})" << "
-";
+                nf << R"({"ts_ms":1798761500000,"chat":"TIU-STUDENTS","sender":"Rahul","category":"Videos","text":"🎥 Video"})" << "\n";
             }
             const auto nevs = wvs::load_notif_events_file(nf_p);
             const auto* nhit = wvs::match_notif_event(nevs, "Videos", 1798761545000LL, "VID-20270101-WA0001.mp4");
