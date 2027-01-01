@@ -95,6 +95,7 @@ public:
     int prune_stale_rows(const std::set<std::string>& valid_keys);
     void upsert_pulled_remote(const PulledRemoteRow& row);
     void upsert_contact_lid(const ContactLidRow& row);
+    int update_chat_name_by_jid(const std::string& jid_or_bare, const std::string& new_chat_name);
     void set_meta(const std::string& key, const std::string& value);
     std::string get_meta(const std::string& key, const std::string& def = "") const;
 

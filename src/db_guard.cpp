@@ -733,7 +733,41 @@ std::vector<SyncedFileRow> ProtectedDatabase::query_pending_drive_files() const 
     auto out = query_explorer_files("_Pending_Next_Backup", "");
     auto orph = query_explorer_files("_Orphaned_Deleted_Message", "");
     out.insert(out.end(), std::make_move_iterator(orph.begin()), std::make_move_iterator(orph.end()));
+    // Also include provisional [Live-Notif] rows so they upgrade to exact msgstore metadata once daily backup lands
+    auto notif = query_explorer_files("__ALL__", "[Live-Notif]");
+    for (auto& r : notif) {
+        if (r.chat_name.ends_with(" [Live-Notif]")) out.push_back(std::move(r));
+    }
     return out;
+}
+
+int ProtectedDatabase::update_chat_name_by_jid(const std::string& jid_or_bare, const std::string& new_chat_name) {
+    if (jid_or_bare.empty() || new_chat_name.empty()) return 0;
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    const auto at = jid_or_bare.find('@');
+    const std::string bare = (at != std::string::npos) ? jid_or_bare.substr(0, at) : jid_or_bare;
+    const std::string full_s = bare + "@s.whatsapp.net";
+    sqlite3* conn = open_connection();
+    sqlite3_stmt* st = nullptr;
+    int changed = 0;
+    const char* sql =
+        "UPDATE synced_files SET chat_name = ?, updated_at = ? "
+        "WHERE chat_id = ? OR chat_id = ? OR chat_id = ? OR chat_name = ? OR chat_name = ?;";
+    if (sqlite3_prepare_v2(conn, sql, -1, &st, nullptr) == SQLITE_OK) {
+        const std::string now = utc_now_iso();
+        sqlite3_bind_text(st, 1, new_chat_name.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 3, jid_or_bare.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 4, bare.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 5, full_s.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 6, jid_or_bare.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 7, bare.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(st);
+        changed = sqlite3_changes(conn);
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(conn);
+    return changed;
 }
 
 std::vector<std::pair<std::string, std::string>> ProtectedDatabase::query_pulled_remote_md5s() const {

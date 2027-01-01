@@ -22,6 +22,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QMenu>
 #include <QMessageBox>
 #include <QScrollArea>
@@ -439,6 +440,18 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
         refresh_dashboard_stats();
         refresh_explorer();
         refresh_contacts();
+        if (cfg_.value("cloud_auto_sync", false) && auto_sync_timer_ && auto_sync_timer_->isActive()) {
+            const int mins = std::max(1, cfg_.value("cloud_sync_interval_minutes", 15));
+            next_sync_at_ = QDateTime::currentDateTime().addSecs(mins * 60);
+            update_sync_countdown();
+        }
+        if (!isVisible() && tray_ && tray_->isVisible() && cfg_.value("tray_notifications", true) && (copied > 0 || errors > 0)) {
+            tray_->showMessage(
+                kAppName,
+                QString("Background sync finished — %1 new, %2 unchanged, %3 errors.").arg(copied).arg(skipped).arg(errors),
+                errors > 0 ? QSystemTrayIcon::Warning : QSystemTrayIcon::Information,
+                4000);
+        }
     }, Qt::QueuedConnection);
     connect(this, &MainWindow::sync_failed_emitted, this, [this](const QString& err) {
         worker_running_ = false;
@@ -495,9 +508,10 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
 
     auto_sync_timer_ = new QTimer(this);
     connect(auto_sync_timer_, &QTimer::timeout, this, &MainWindow::start_sync);
-    if (cfg_.value("cloud_auto_sync", false)) {
-        auto_sync_timer_->start(std::max(1, cfg_.value("cloud_sync_interval_minutes", 15)) * 60 * 1000);
-    }
+    countdown_timer_ = new QTimer(this);
+    countdown_timer_->setInterval(1000);
+    connect(countdown_timer_, &QTimer::timeout, this, &MainWindow::update_sync_countdown);
+    apply_auto_sync_schedule(true);
 
     refresh_dashboard_stats();
     refresh_explorer();
@@ -515,20 +529,143 @@ void MainWindow::close_logger() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (!really_quit_ && !self_test_mode_ && cfg_.value("close_to_tray", true) && tray_ && tray_->isVisible()) {
+        event->ignore();
+        hide();
+        if (!tray_notice_shown_ && cfg_.value("tray_notifications", true)) {
+            tray_notice_shown_ = true;
+            tray_->showMessage(
+                kAppName,
+                "Running in system tray. Periodic background sync stays active.",
+                QSystemTrayIcon::Information,
+                4000);
+        }
+        if (logger_) logger_->info("Minimized to system tray (Close-to-Tray active).");
+        return;
+    }
     stop_flag_ = true;
+    if (auto_sync_timer_) auto_sync_timer_->stop();
+    if (countdown_timer_) countdown_timer_->stop();
+    if (tray_) tray_->hide();
     close_logger();
     QMainWindow::closeEvent(event);
+}
+
+void MainWindow::restore_from_tray() {
+    show();
+    setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
+    showNormal();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::quit_application() {
+    really_quit_ = true;
+    stop_flag_ = true;
+    if (auto_sync_timer_) auto_sync_timer_->stop();
+    if (countdown_timer_) countdown_timer_->stop();
+    if (tray_) tray_->hide();
+    close_logger();
+    qApp->quit();
+}
+
+void MainWindow::apply_auto_sync_schedule(bool reset_countdown) {
+    if (!auto_sync_timer_ || !countdown_timer_) return;
+    const bool enabled = cfg_.value("cloud_auto_sync", false);
+    const int mins = std::max(1, cfg_.value("cloud_sync_interval_minutes", 15));
+    auto_sync_timer_->stop();
+    if (enabled) {
+        auto_sync_timer_->start(mins * 60 * 1000);
+        if (reset_countdown || !next_sync_at_.isValid()) {
+            next_sync_at_ = QDateTime::currentDateTime().addSecs(mins * 60);
+        }
+        if (!self_test_mode_ && !countdown_timer_->isActive()) countdown_timer_->start();
+    } else {
+        countdown_timer_->stop();
+        next_sync_at_ = QDateTime();
+    }
+    if (tray_auto_sync_act_) {
+        tray_auto_sync_act_->blockSignals(true);
+        tray_auto_sync_act_->setChecked(enabled);
+        tray_auto_sync_act_->setText(enabled ? QString("Background Auto-Sync: ON (%1m)").arg(mins)
+                                             : "Background Auto-Sync: OFF");
+        tray_auto_sync_act_->blockSignals(false);
+    }
+    update_sync_countdown();
+}
+
+void MainWindow::update_sync_countdown() {
+    const bool enabled = cfg_.value("cloud_auto_sync", false);
+    const int mins = std::max(1, cfg_.value("cloud_sync_interval_minutes", 15));
+    QString badge_txt;
+    QString detail_txt;
+    if (!enabled) {
+        badge_txt = "Auto-Sync: Off";
+        detail_txt = "Background Auto-Sync is disabled. Enable it above to sync periodically.";
+        if (sync_badge_) {
+            sync_badge_->setStyleSheet("QPushButton { background-color: #111827; color: #94a3b8; border: 1px solid #334155; border-radius: 14px; padding: 5px 14px; font-weight: 600; } QPushButton:hover { border-color: #38bdf8; color: #f8fafc; }");
+        }
+        if (settings_sync_status_lbl_) settings_sync_status_lbl_->setStyleSheet("color: #94a3b8; font-weight: 600;");
+    } else if (worker_running_.load()) {
+        badge_txt = "Auto-Sync: Running...";
+        detail_txt = QString("Active — syncing now (interval: every %1 min)").arg(mins);
+        if (sync_badge_) {
+            sync_badge_->setStyleSheet("QPushButton { background-color: #0c4a6e; color: #38bdf8; border: 1px solid #0284c7; border-radius: 14px; padding: 5px 14px; font-weight: 600; }");
+        }
+        if (settings_sync_status_lbl_) settings_sync_status_lbl_->setStyleSheet("color: #38bdf8; font-weight: 600;");
+    } else {
+        const qint64 rem = next_sync_at_.isValid()
+                               ? std::max<qint64>(0, QDateTime::currentDateTime().secsTo(next_sync_at_))
+                               : static_cast<qint64>(mins * 60);
+        const QString rem_str = format_eta_q(static_cast<double>(rem));
+        badge_txt = QString("Auto-Sync: %1").arg(rem_str);
+        detail_txt = QString("Active (every %1 min) — next background sync in %2").arg(mins).arg(rem_str);
+        if (sync_badge_) {
+            sync_badge_->setStyleSheet("QPushButton { background-color: #082f49; color: #38bdf8; border: 1px solid #0ea5e9; border-radius: 14px; padding: 5px 14px; font-weight: 600; } QPushButton:hover { background-color: #0c4a6e; }");
+        }
+        if (settings_sync_status_lbl_) settings_sync_status_lbl_->setStyleSheet("color: #34d399; font-weight: 600;");
+    }
+    if (sync_badge_) sync_badge_->setText(badge_txt);
+    if (settings_sync_status_lbl_) settings_sync_status_lbl_->setText(detail_txt);
+    if (tray_) {
+        tray_->setToolTip(QString("%1 v%2 — %3").arg(kAppName, kAppVersion, badge_txt));
+    }
 }
 
 void MainWindow::setup_tray() {
     if (self_test_mode_ || !QSystemTrayIcon::isSystemTrayAvailable()) return;
     tray_ = new QSystemTrayIcon(app_icon_, this);
     auto* menu = new QMenu(this);
-    menu->addAction("Open WhatsApp Vault Studio", this, &QWidget::showNormal);
-    menu->addAction("Scan && Index Master Folder", this, &MainWindow::start_sync);
+    menu->addAction("Open WhatsApp Vault Studio", this, &MainWindow::restore_from_tray);
+    menu->addAction("Scan && Index Master Folder Now", this, &MainWindow::start_sync);
+    menu->addAction("Re-Resolve Pending Metadata", this, &MainWindow::start_recategorize);
     menu->addSeparator();
-    menu->addAction("Quit", qApp, &QApplication::quit);
+    tray_auto_sync_act_ = menu->addAction("Background Auto-Sync");
+    tray_auto_sync_act_->setCheckable(true);
+    tray_auto_sync_act_->setChecked(cfg_.value("cloud_auto_sync", false));
+    connect(tray_auto_sync_act_, &QAction::toggled, this, [this](bool checked) {
+        if (chk_auto_sync_) chk_auto_sync_->setChecked(checked);
+        save_settings_from_ui(true);
+        if (logger_) logger_->info(checked ? "Enabled Background Auto-Sync from system tray."
+                                           : "Paused Background Auto-Sync from system tray.");
+    });
+    menu->addAction("Sync && Tray Settings...", this, [this]() {
+        restore_from_tray();
+        if (tabs_) tabs_->setCurrentIndex(3);
+    });
+    menu->addSeparator();
+    menu->addAction("Quit WhatsApp Vault Studio", this, &MainWindow::quit_application);
     tray_->setContextMenu(menu);
+    connect(tray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+            if (isVisible() && !isMinimized()) {
+                raise();
+                activateWindow();
+            } else {
+                restore_from_tray();
+            }
+        }
+    });
     tray_->setToolTip(QString("%1 v%2").arg(kAppName, kAppVersion));
     tray_->show();
 }
@@ -545,6 +682,13 @@ void MainWindow::build_ui() {
     title_lbl->setStyleSheet("font-size: 19px; font-weight: 700; color: #f8fafc;");
     hdr->addWidget(title_lbl);
     hdr->addStretch(1);
+    sync_badge_ = new QPushButton("Auto-Sync: Off", this);
+    sync_badge_->setCursor(Qt::PointingHandCursor);
+    sync_badge_->setToolTip("Click to configure Background Auto-Sync & System Tray settings");
+    connect(sync_badge_, &QPushButton::clicked, this, [this]() {
+        if (tabs_) tabs_->setCurrentIndex(3);
+    });
+    hdr->addWidget(sync_badge_);
     cloud_badge_ = new QLabel("Google Drive: Not Connected", this);
     cloud_badge_->setStyleSheet("background-color: #1e293b; color: #fbbf24; border: 1px solid #f59e0b; border-radius: 14px; padding: 5px 14px; font-weight: 600;");
     hdr->addWidget(cloud_badge_);
@@ -700,10 +844,13 @@ QWidget* MainWindow::build_contacts_tab() {
     contact_search_ = new QLineEdit(w);
     contact_search_->setPlaceholderText("Filter JID, phone, LID, or display name...");
     connect(contact_search_, &QLineEdit::textChanged, this, &MainWindow::refresh_contacts);
+    auto* btn_imp_contacts = new QPushButton("Import Contacts (.vcf / .csv)...", w);
+    connect(btn_imp_contacts, &QPushButton::clicked, this, &MainWindow::import_contacts_file);
     auto* btn_save = new QPushButton("Save Custom Overrides", w);
     btn_save->setObjectName("PrimaryBtn");
     connect(btn_save, &QPushButton::clicked, this, &MainWindow::save_contact_overrides);
     top->addWidget(contact_search_, 1);
+    top->addWidget(btn_imp_contacts);
     top->addWidget(btn_save);
     lay->addLayout(top);
 
@@ -812,7 +959,54 @@ QWidget* MainWindow::build_settings_tab() {
     fl_l->addWidget(key_valid_lbl_, 1, 3);
     lay->addWidget(g_local);
 
-    // 4. Options & Anti-Corruption
+    // 4. System Tray & Periodic Background Sync Scheduler
+    auto* g_tray = new QGroupBox("System Tray && Periodic Background Sync Scheduler", container);
+    auto* gl_t = new QGridLayout(g_tray);
+    chk_close_to_tray_ = new QCheckBox("Close to System Tray instead of quitting (keeps background sync running)", g_tray);
+    chk_close_to_tray_->setChecked(cfg_.value("close_to_tray", true));
+    chk_start_minimized_ = new QCheckBox("Start minimized in System Tray", g_tray);
+    chk_start_minimized_->setChecked(cfg_.value("start_minimized_to_tray", false));
+    chk_tray_notify_ = new QCheckBox("Show tray notifications when background sync finds new/resolved files", g_tray);
+    chk_tray_notify_->setChecked(cfg_.value("tray_notifications", true));
+    chk_auto_sync_ = new QCheckBox("Enable Periodic Background Auto-Sync Timer", g_tray);
+    chk_auto_sync_->setChecked(cfg_.value("cloud_auto_sync", false));
+    connect(chk_auto_sync_, &QCheckBox::toggled, this, [this](bool) { save_settings_from_ui(true); });
+
+    gl_t->addWidget(chk_close_to_tray_, 0, 0);
+    gl_t->addWidget(chk_start_minimized_, 0, 1);
+    gl_t->addWidget(chk_tray_notify_, 1, 0);
+    gl_t->addWidget(chk_auto_sync_, 1, 1);
+
+    auto* sched_row = new QHBoxLayout();
+    sched_row->setSpacing(12);
+    sp_interval_ = new QSpinBox(g_tray);
+    sp_interval_->setRange(1, 1440);
+    sp_interval_->setValue(cfg_.value("cloud_sync_interval_minutes", 15));
+    sp_interval_->setMinimumHeight(32);
+    connect(sp_interval_, QOverload<int>::of(&QSpinBox::valueChanged, this, [this](int) { save_settings_from_ui(true); });
+
+    settings_sync_status_lbl_ = new QLabel("Background Auto-Sync is disabled.", g_tray);
+    settings_sync_status_lbl_->setStyleSheet("color: #94a3b8; font-weight: 600;");
+
+    auto* btn_sync_now = new QPushButton("Sync Now", g_tray);
+    btn_sync_now->setObjectName("PrimaryBtn");
+    connect(btn_sync_now, &QPushButton::clicked, this, &MainWindow::start_sync);
+
+    auto* btn_reset_timer = new QPushButton("Reset Timer", g_tray);
+    connect(btn_reset_timer, &QPushButton::clicked, this, [this]() {
+        apply_auto_sync_schedule(true);
+        if (logger_) logger_->info("Reset background auto-sync countdown timer.");
+    });
+
+    sched_row->addWidget(new QLabel("Sync Interval (minutes):", g_tray));
+    sched_row->addWidget(sp_interval_);
+    sched_row->addWidget(settings_sync_status_lbl_, 1);
+    sched_row->addWidget(btn_reset_timer);
+    sched_row->addWidget(btn_sync_now);
+    gl_t->addLayout(sched_row, 2, 0, 1, 2);
+    lay->addWidget(g_tray);
+
+    // 5. Indexing Filters, Anti-Corruption Database & Elevation
     auto* g_opts = new QGroupBox("Indexing Filters, Anti-Corruption Database && Elevation", container);
     auto* gl_o = new QGridLayout(g_opts);
     chk_media_ = new QCheckBox("Index Media Files (Read-Only, Zero Duplication)", g_opts);
@@ -827,8 +1021,6 @@ QWidget* MainWindow::build_settings_tab() {
     chk_stickers_->setChecked(cfg_.value("skip_stickers", false));
     chk_refile_ = new QCheckBox("Auto-resolve _Pending_Next_Backup && renamed chats", g_opts);
     chk_refile_->setChecked(cfg_.value("auto_refile_pending", true));
-    chk_auto_sync_ = new QCheckBox("Background Auto-Index Timer", g_opts);
-    chk_auto_sync_->setChecked(cfg_.value("cloud_auto_sync", false));
     chk_admin_ = new QCheckBox("Always launch as Administrator (UAC)", g_opts);
     chk_admin_->setChecked(cfg_.value("always_admin", false));
 
@@ -838,16 +1030,10 @@ QWidget* MainWindow::build_settings_tab() {
     gl_o->addWidget(chk_sent_, 1, 1);
     gl_o->addWidget(chk_stickers_, 2, 0);
     gl_o->addWidget(chk_refile_, 2, 1);
-    gl_o->addWidget(chk_auto_sync_, 3, 0);
-    gl_o->addWidget(chk_admin_, 3, 1);
+    gl_o->addWidget(chk_admin_, 3, 0);
 
     auto* spin_row = new QHBoxLayout();
     spin_row->setSpacing(14);
-    sp_interval_ = new QSpinBox(g_opts);
-    sp_interval_->setRange(1, 1440);
-    sp_interval_->setValue(cfg_.value("cloud_sync_interval_minutes", 15));
-    sp_interval_->setMinimumHeight(32);
-
     sp_workers_ = new QSpinBox(g_opts);
     sp_workers_->setRange(1, 16);
     sp_workers_->setValue(cfg_.value("cloud_workers", 6));
@@ -868,15 +1054,13 @@ QWidget* MainWindow::build_settings_tab() {
         cfg_["log_level"] = log_level_to_string(lv);
     });
 
-    spin_row->addWidget(new QLabel("Auto-Index Interval (min):", g_opts));
-    spin_row->addWidget(sp_interval_);
     spin_row->addWidget(new QLabel("Cloud Workers:", g_opts));
     spin_row->addWidget(sp_workers_);
     spin_row->addWidget(new QLabel("Log Level:", g_opts));
     spin_row->addWidget(cmb_log_level_);
     spin_row->addStretch(1);
     spin_row->addWidget(btn_heal);
-    gl_o->addLayout(spin_row, 5, 0, 1, 2);
+    gl_o->addLayout(spin_row, 4, 0, 1, 2);
     lay->addWidget(g_opts);
 
     auto* save_row = new QHBoxLayout();
@@ -1129,6 +1313,8 @@ void MainWindow::explorer_row_menu(const QPoint& pos) {
     QAction* a_dl = menu.addAction("Open Locally (Fetch from Google Drive)");
     QAction* a_open = menu.addAction("Open in Google Drive (Browser)");
     QAction* a_copy = menu.addAction("Copy Google Drive Link");
+    menu.addSeparator();
+    QAction* a_assign = menu.addAction("Assign to Chat...");
     QAction* chosen = menu.exec(file_table_->viewport()->mapToGlobal(pos));
     if (chosen == a_dl) {
         open_explorer_row_local(row);
@@ -1137,6 +1323,8 @@ void MainWindow::explorer_row_menu(const QPoint& pos) {
     } else if (chosen == a_copy && !url.empty()) {
         QApplication::clipboard()->setText(QString::fromStdString(url));
         logger_->info("Copied Google Drive link to clipboard.");
+    } else if (chosen == a_assign) {
+        assign_row_to_chat(row);
     }
 }
 
@@ -1184,23 +1372,91 @@ void MainWindow::refresh_contacts() {
     contacts_table_->setSortingEnabled(true);
 }
 
+void MainWindow::assign_row_to_chat(const SyncedFileRow& row) {
+    QStringList choices;
+    for (const auto& [name, _] : all_chats_) {
+        if (name == "_Pending_Next_Backup" || name == "_Orphaned_Deleted_Message") continue;
+        choices << QString::fromStdString(name);
+    }
+    bool ok = false;
+    const QString chosen = QInputDialog::getItem(
+        this,
+        "Assign File to Chat",
+        QString("Select or type a chat name for '%1':").arg(QString::fromStdString(row.file_name)),
+        choices,
+        0,
+        true,
+        &ok);
+    if (!ok || chosen.trimmed().isEmpty()) return;
+    SyncedFileRow updated = row;
+    updated.chat_name = sanitize_folder_name(chosen.trimmed().toStdString());
+    auto db = get_protected_db(cfg_);
+    db.upsert_synced_file(updated);
+    logger_->success("Manually assigned '" + row.file_name + "' -> " + updated.chat_name);
+    refresh_dashboard_stats();
+    refresh_explorer();
+}
+
 void MainWindow::save_contact_overrides() {
     nlohmann::json cmap = cfg_.contains("contacts_map") && cfg_["contacts_map"].is_object()
                               ? cfg_["contacts_map"]
                               : nlohmann::json::object();
     auto db = get_protected_db(cfg_);
+    int files_renamed = 0;
     for (int i = 0; i < contacts_table_->rowCount(); ++i) {
         const std::string jid = contacts_table_->item(i, 0)->text().trimmed().toStdString();
         const std::string name = contacts_table_->item(i, 1)->text().trimmed().toStdString();
+        const std::string lid = contacts_table_->item(i, 2) ? contacts_table_->item(i, 2)->text().trimmed().toStdString() : "";
         if (!jid.empty() && !name.empty()) {
-            cmap[jid] = name;
             const auto at = jid.find('@');
-            db.upsert_contact_lid({jid, name, at != std::string::npos ? jid.substr(0, at) : jid, "", "override", ""});
+            const std::string bare = (at != std::string::npos) ? jid.substr(0, at) : jid;
+            if (name != bare) {
+                cmap[jid] = name;
+                cmap[bare] = name;
+                db.upsert_contact_lid({jid, name, bare, lid, "override", ""});
+                files_renamed += db.update_chat_name_by_jid(jid, sanitize_folder_name(name));
+            }
         }
     }
     cfg_["contacts_map"] = cmap;
     save_config(cfg_);
-    logger_->success("Saved contact & LID name overrides.");
+    refresh_dashboard_stats();
+    refresh_explorer();
+    refresh_contacts();
+    logger_->success("Saved contact & LID name overrides (" + std::to_string(files_renamed) + " indexed file rows updated).");
+}
+
+void MainWindow::import_contacts_file() {
+    const QString p = QFileDialog::getOpenFileName(
+        this,
+        "Import Contacts (vCard .vcf or Google Contacts .csv)",
+        "",
+        "Contacts Files (*.vcf *.vcard *.csv);;All Files (*)");
+    if (p.isEmpty()) return;
+    const auto imported = parse_contacts_file(p.toStdString());
+    if (imported.empty()) {
+        QMessageBox::warning(this, "No Contacts Found", "Could not parse any phone/name entries from the selected file.");
+        return;
+    }
+    nlohmann::json cmap = cfg_.contains("contacts_map") && cfg_["contacts_map"].is_object()
+                              ? cfg_["contacts_map"]
+                              : nlohmann::json::object();
+    auto db = get_protected_db(cfg_);
+    int files_renamed = 0;
+    for (const auto& [digits, name] : imported) {
+        const std::string full_jid = digits + "@s.whatsapp.net";
+        cmap[digits] = name;
+        cmap[full_jid] = name;
+        db.upsert_contact_lid({full_jid, name, digits, "", "imported", ""});
+        files_renamed += db.update_chat_name_by_jid(digits, sanitize_folder_name(name));
+    }
+    cfg_["contacts_map"] = cmap;
+    save_config(cfg_);
+    refresh_dashboard_stats();
+    refresh_explorer();
+    refresh_contacts();
+    logger_->success("Imported " + std::to_string(imported.size()) + " contacts (" +
+                     std::to_string(files_renamed) + " indexed file rows updated immediately).");
 }
 
 void MainWindow::import_client_secret_json() {
@@ -1303,6 +1559,9 @@ void MainWindow::save_settings_from_ui(bool silent) {
     cfg_["include_sent_folder"] = chk_sent_->isChecked();
     cfg_["skip_stickers"] = chk_stickers_->isChecked();
     cfg_["auto_refile_pending"] = chk_refile_->isChecked();
+    if (chk_close_to_tray_) cfg_["close_to_tray"] = chk_close_to_tray_->isChecked();
+    if (chk_start_minimized_) cfg_["start_minimized_to_tray"] = chk_start_minimized_->isChecked();
+    if (chk_tray_notify_) cfg_["tray_notifications"] = chk_tray_notify_->isChecked();
     cfg_["cloud_auto_sync"] = chk_auto_sync_->isChecked();
     cfg_["always_admin"] = chk_admin_->isChecked();
     cfg_["cloud_sync_interval_minutes"] = sp_interval_->value();
@@ -1313,10 +1572,7 @@ void MainWindow::save_settings_from_ui(bool silent) {
         if (logger_) logger_->set_min_level(lv);
     }
     if (!self_test_mode_) save_config(cfg_);
-    auto_sync_timer_->stop();
-    if (cfg_.value("cloud_auto_sync", false)) {
-        auto_sync_timer_->start(std::max(1, cfg_.value("cloud_sync_interval_minutes", 15)) * 60 * 1000);
-    }
+    apply_auto_sync_schedule(true);
     if (!silent) logger_->success("Saved settings to config.json.");
 }
 

@@ -7,7 +7,9 @@
 #include <utility>
 #include <vector>
 
+#include <QAction>
 #include <QCheckBox>
+#include <QDateTime>
 #include <QComboBox>
 #include <QDialog>
 #include <QFrame>
@@ -35,7 +37,7 @@
 namespace wvs {
 
 inline constexpr const char* kAppName = "WhatsApp Vault Studio";
-inline constexpr const char* kAppVersion = "3.2.2-cpp23";
+inline constexpr const char* kAppVersion = "3.3.0-cpp23";
 
 const char* dark_stylesheet();
 QString format_bytes_q(std::int64_t bytes);
@@ -84,6 +86,9 @@ public:
     QSpinBox* workers_spin() const { return sp_workers_; }
     QComboBox* log_level_combo() const { return cmb_log_level_; }
     QTableWidget* explorer_table() const { return file_table_; }
+    QCheckBox* close_to_tray_check() const { return chk_close_to_tray_; }
+    QCheckBox* auto_sync_check() const { return chk_auto_sync_; }
+    QPushButton* sync_badge_button() const { return sync_badge_; }
     void close_logger();
     const std::filesystem::path& session_log_path() const { return session_log_path_; }
 
@@ -105,6 +110,10 @@ protected:
 private:
     void build_ui();
     void setup_tray();
+    void restore_from_tray();
+    void quit_application();
+    void apply_auto_sync_schedule(bool reset_countdown = true);
+    void update_sync_countdown();
     QWidget* build_dashboard_tab();
     QWidget* build_explorer_tab();
     QWidget* build_contacts_tab();
@@ -125,8 +134,10 @@ private:
     void open_explorer_row_default(int row_idx, int col_idx);
     void open_explorer_row_local(const SyncedFileRow& row);
     void export_csv();
+    void assign_row_to_chat(const SyncedFileRow& row);
     void refresh_contacts();
     void save_contact_overrides();
+    void import_contacts_file();
 
     void import_client_secret_json();
     void import_config_json();
@@ -148,9 +159,15 @@ private:
     std::filesystem::path session_log_path_;
     std::unique_ptr<TraceLogger> logger_;
     QIcon app_icon_;
+    bool really_quit_ = false;
+    bool tray_notice_shown_ = false;
+    QDateTime next_sync_at_;
     QSystemTrayIcon* tray_ = nullptr;
+    QAction* tray_auto_sync_act_ = nullptr;
     QTimer* auto_sync_timer_ = nullptr;
+    QTimer* countdown_timer_ = nullptr;
 
+    QPushButton* sync_badge_ = nullptr;
     QLabel* cloud_badge_ = nullptr;
     QTabWidget* tabs_ = nullptr;
 
@@ -195,8 +212,12 @@ private:
     QCheckBox* chk_sent_ = nullptr;
     QCheckBox* chk_stickers_ = nullptr;
     QCheckBox* chk_refile_ = nullptr;
+    QCheckBox* chk_close_to_tray_ = nullptr;
+    QCheckBox* chk_start_minimized_ = nullptr;
+    QCheckBox* chk_tray_notify_ = nullptr;
     QCheckBox* chk_auto_sync_ = nullptr;
     QCheckBox* chk_admin_ = nullptr;
+    QLabel* settings_sync_status_lbl_ = nullptr;
     QSpinBox* sp_interval_ = nullptr;
     QSpinBox* sp_workers_ = nullptr;
     QComboBox* cmb_log_level_ = nullptr;

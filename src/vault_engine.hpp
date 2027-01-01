@@ -45,10 +45,19 @@ struct MediaIndexEntry {
     std::int64_t file_size = 0;
 };
 
+struct NotifMediaEvent {
+    std::int64_t ts_ms = 0;
+    std::string chat_name;
+    std::string sender;
+    std::string category;
+    std::string text;
+};
+
 struct MediaMatchBundle {
     std::map<std::string, MediaIndexEntry> by_name;
     std::map<std::string, MediaIndexEntry> by_stem;
     std::unordered_map<std::int64_t, std::vector<MediaIndexEntry>> by_size;
+    std::vector<ContactLidRow> discovered_contacts;
     std::int64_t max_msgstore_ts_ms = 0;
 };
 
@@ -72,6 +81,13 @@ std::string detect_category(const std::string& rel_path, const std::string& file
 
 std::map<std::string, std::string> load_wa_contacts_map(const std::filesystem::path& wa_db_path,
                                                         const nlohmann::json& custom_map);
+std::map<std::string, std::string> parse_contacts_file(const std::filesystem::path& path);
+std::vector<NotifMediaEvent> load_notif_events_file(const std::filesystem::path& path);
+const NotifMediaEvent* match_notif_event(const std::vector<NotifMediaEvent>& events,
+                                         const std::string& category,
+                                         std::int64_t file_ts_ms,
+                                         const std::string& file_name,
+                                         std::int64_t max_window_ms = 180000LL);
 void merge_msgstore_media_index(const std::filesystem::path& msgstore_path,
                                 const std::map<std::string, std::string>& contacts_map,
                                 std::map<std::string, MediaIndexEntry>& idx,

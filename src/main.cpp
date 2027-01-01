@@ -180,6 +180,67 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
             }
         }
         lines.push_back("V322_CHECKS_OK: stem_ext_fallback=true size_ts_fallback=true separate_log_file=true draggable_columns=true");
+
+        // 2d. v3.3.0 Checks: wa.db multi-table (nickname/wa_vnames), VCF/CSV import, live-notif correlation, Close-to-Tray & Auto-Sync UI
+        {
+            // (a) wa.db fallback columns (nickname + wa_vnames)
+            const auto wa_p = tmp / "test_wa.sqlite";
+            sqlite3* wconn = nullptr;
+            if (sqlite3_open(wa_p.string().c_str(), &wconn) != SQLITE_OK) throw std::runtime_error("wa test db open failed");
+            const char* wa_ddl =
+                "CREATE TABLE wa_contacts (jid TEXT, display_name TEXT, wa_name TEXT, nickname TEXT);"
+                "INSERT INTO wa_contacts VALUES ('919830123968@s.whatsapp.net', '', '', 'Mom');"
+                "CREATE TABLE wa_vnames (jid TEXT, verified_name TEXT);"
+                "INSERT INTO wa_vnames VALUES ('916289056675@s.whatsapp.net', 'College Office');";
+            char* werr = nullptr;
+            if (sqlite3_exec(wconn, wa_ddl, nullptr, nullptr, &werr) != SQLITE_OK) {
+                if (werr) sqlite3_free(werr);
+                sqlite3_close(wconn);
+                throw std::runtime_error("wa test ddl failed");
+            }
+            sqlite3_close(wconn);
+            const auto cmap = wvs::load_wa_contacts_map(wa_p, nlohmann::json::object());
+            if (!cmap.contains("919830123968") || cmap.at("919830123968") != "Mom" ||
+                !cmap.contains("916289056675") || cmap.at("916289056675") != "College Office") {
+                throw std::runtime_error("v3.3.0 wa.db nickname/wa_vnames fallback check failed");
+            }
+
+            // (b) VCF & CSV contact import
+            const auto vcf_p = tmp / "contacts.vcf";
+            {
+                std::ofstream vf(vcf_p);
+                vf << "BEGIN:VCARD
+VERSION:3.0
+FN:Rahul Sen
+TEL;TYPE=CELL:+91 76768-91678
+END:VCARD
+";
+            }
+            const auto parsed_vcf = wvs::parse_contacts_file(vcf_p);
+            if (!parsed_vcf.contains("917676891678") || parsed_vcf.at("917676891678") != "Rahul Sen") {
+                throw std::runtime_error("v3.3.0 VCF contact import check failed");
+            }
+
+            // (c) Real-time Android Notification Event Log correlation (wvs_notif_events.jsonl)
+            const auto nf_p = tmp / "wvs_notif_events.jsonl";
+            {
+                std::ofstream nf(nf_p);
+                nf << R"({"ts_ms":1798761500000,"chat":"TIU-STUDENTS","sender":"Rahul","category":"Videos","text":"🎥 Video"})" << "
+";
+            }
+            const auto nevs = wvs::load_notif_events_file(nf_p);
+            const auto* nhit = wvs::match_notif_event(nevs, "Videos", 1798761545000LL, "VID-20270101-WA0001.mp4");
+            if (!nhit || nhit->chat_name != "TIU-STUDENTS") {
+                throw std::runtime_error("v3.3.0 live notification event correlation check failed");
+            }
+
+            // (d) Close-to-Tray & Auto-Sync Settings UI controls
+            if (!win.close_to_tray_check() || !win.close_to_tray_check()->isChecked() ||
+                !win.auto_sync_check() || !win.sync_badge_button()) {
+                throw std::runtime_error("v3.3.0 Close-to-Tray / Auto-Sync UI controls check failed");
+            }
+        }
+        lines.push_back("V330_CHECKS_OK: wa_multitable=true vcf_import=true live_notif_correlator=true close_to_tray_ui=true");
         win.show();
         app.processEvents();
 
@@ -259,8 +320,11 @@ int main(int argc, char** argv) {
     app.setApplicationVersion(wvs::kAppVersion);
     app.setStyleSheet(wvs::dark_stylesheet());
     app.setWindowIcon(QIcon(":/icons/app_icon.ico"));
+    app.setQuitOnLastWindowClosed(false);
 
     wvs::MainWindow win(cfg, false);
-    win.show();
+    if (!(cfg.value("start_minimized_to_tray", false) && QSystemTrayIcon::isSystemTrayAvailable())) {
+        win.show();
+    }
     return app.exec();
 }

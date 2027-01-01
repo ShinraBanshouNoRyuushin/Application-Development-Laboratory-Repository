@@ -143,6 +143,56 @@ std::tuple<std::string, std::string, std::int64_t> extract_month_and_datetime(
     return format_epoch_ms_local(now_ms);
 }
 
+std::string digits_only(const std::string& raw) {
+    std::string d;
+    d.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (std::isdigit(c)) d.push_back(static_cast<char>(c));
+    }
+    return d;
+}
+
+void insert_contact_keys(std::map<std::string, std::string>& contacts,
+                         const std::string& jid_or_phone,
+                         const std::string& name,
+                         bool high_priority = false) {
+    if (jid_or_phone.empty() || name.empty()) return;
+    if (high_priority || !contacts.contains(jid_or_phone)) contacts[jid_or_phone] = name;
+    const auto at = jid_or_phone.find('@');
+    const std::string bare = (at != std::string::npos) ? jid_or_phone.substr(0, at) : jid_or_phone;
+    if (!bare.empty() && (high_priority || !contacts.contains(bare))) contacts[bare] = name;
+    const std::string digs = digits_only(bare);
+    if (digs.size() >= 7) {
+        if (high_priority || !contacts.contains(digs)) contacts[digs] = name;
+        if (high_priority || !contacts.contains(digs + "@s.whatsapp.net")) contacts[digs + "@s.whatsapp.net"] = name;
+        if (digs.size() >= 10) {
+            const std::string tail10 = digs.substr(digs.size() - 10);
+            const std::string tkey = "tail10:" + tail10;
+            if (high_priority || !contacts.contains(tkey)) contacts[tkey] = name;
+        }
+    }
+}
+
+std::string lookup_contact_name(const std::map<std::string, std::string>& contacts,
+                                const std::string& raw_jid,
+                                const std::string& bare) {
+    if (!raw_jid.empty()) {
+        if (const auto it = contacts.find(raw_jid); it != contacts.end() && !it->second.empty()) return it->second;
+    }
+    if (!bare.empty()) {
+        if (const auto it = contacts.find(bare); it != contacts.end() && !it->second.empty()) return it->second;
+        const std::string digs = digits_only(bare);
+        if (!digs.empty()) {
+            if (const auto it = contacts.find(digs); it != contacts.end() && !it->second.empty()) return it->second;
+            if (digs.size() >= 10) {
+                const std::string tkey = "tail10:" + digs.substr(digs.size() - 10);
+                if (const auto it = contacts.find(tkey); it != contacts.end() && !it->second.empty()) return it->second;
+            }
+        }
+    }
+    return {};
+}
+
 // Merge contacts from a decrypted wa.db file into an existing contacts map (newer overrides older)
 void merge_wa_contacts_into(const std::filesystem::path& wa_db_path,
                             std::map<std::string, std::string>& contacts,
@@ -154,46 +204,104 @@ void merge_wa_contacts_into(const std::filesystem::path& wa_db_path,
         if (conn) sqlite3_close(conn);
         return;
     }
-    const auto cols = get_table_columns(conn, "wa_contacts");
-    if (!cols.contains("jid")) {
-        if (logger) logger->debug("wa.db has no wa_contacts.jid column: " + wa_db_path.filename().string());
-        sqlite3_close(conn);
-        return;
-    }
-    const std::string dn_col = cols.contains("display_name") ? "display_name" : "''";
-    const std::string wn_col = cols.contains("wa_name") ? "wa_name" : "''";
-    const std::string gn_col = cols.contains("given_name") ? "given_name" : "''";
-    const std::string fn_col = cols.contains("family_name") ? "family_name" : "''";
-    const std::string sn_col = cols.contains("sort_name") ? "sort_name" : "''";
-    const std::string sql = "SELECT jid, " + dn_col + ", " + wn_col + ", " + gn_col + ", " + fn_col + ", " + sn_col +
-                            " FROM wa_contacts WHERE jid IS NOT NULL;";
-    sqlite3_stmt* st = nullptr;
+
     int loaded = 0;
-    if (sqlite3_prepare_v2(conn, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
-        while (sqlite3_step(st) == SQLITE_ROW) {
-            const std::string jid = col_text(st, 0);
-            const std::string dname = col_text(st, 1);
-            const std::string wname = col_text(st, 2);
-            const std::string gname = col_text(st, 3);
-            const std::string fname = col_text(st, 4);
-            const std::string sname = col_text(st, 5);
-            std::string full_gf = gname;
-            if (!fname.empty()) full_gf += (full_gf.empty() ? "" : " ") + fname;
-            const std::string best = !dname.empty() ? dname
-                                   : (!full_gf.empty() ? full_gf
-                                   : (!sname.empty() ? sname : wname));
-            if (!jid.empty() && !best.empty()) {
-                contacts[jid] = best;
-                const auto at = jid.find('@');
-                if (at != std::string::npos) {
-                    const std::string bare = jid.substr(0, at);
-                    if (!contacts.contains(bare) || !dname.empty()) contacts[bare] = best;
+    int wa_contacts_rows = 0;
+    const auto cols = get_table_columns(conn, "wa_contacts");
+    if (cols.contains("jid")) {
+        const std::string dn_col = cols.contains("display_name") ? "display_name" : "''";
+        const std::string wn_col = cols.contains("wa_name") ? "wa_name" : "''";
+        const std::string gn_col = cols.contains("given_name") ? "given_name" : "''";
+        const std::string fn_col = cols.contains("family_name") ? "family_name" : "''";
+        const std::string sn_col = cols.contains("sort_name") ? "sort_name" : "''";
+        const std::string nn_col = cols.contains("nickname") ? "nickname" : "''";
+        const std::string co_col = cols.contains("company") ? "company" : "''";
+        const std::string lid_col = cols.contains("lid") ? "lid" : "''";
+        const std::string sql = "SELECT jid, " + dn_col + ", " + wn_col + ", " + gn_col + ", " + fn_col + ", " +
+                                sn_col + ", " + nn_col + ", " + co_col + ", " + lid_col +
+                                " FROM wa_contacts WHERE jid IS NOT NULL;";
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(conn, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                ++wa_contacts_rows;
+                const std::string jid = col_text(st, 0);
+                const std::string dname = col_text(st, 1);
+                const std::string wname = col_text(st, 2);
+                const std::string gname = col_text(st, 3);
+                const std::string fname = col_text(st, 4);
+                const std::string sname = col_text(st, 5);
+                const std::string nname = col_text(st, 6);
+                const std::string comp = col_text(st, 7);
+                const std::string lid = col_text(st, 8);
+                std::string full_gf = gname;
+                if (!fname.empty()) full_gf += (full_gf.empty() ? "" : " ") + fname;
+                const std::string best = !dname.empty() ? dname
+                                       : (!full_gf.empty() ? full_gf
+                                       : (!sname.empty() ? sname
+                                       : (!wname.empty() ? wname
+                                       : (!nname.empty() ? nname : comp))));
+                if (!jid.empty() && !best.empty()) {
+                    insert_contact_keys(contacts, jid, best, !dname.empty());
+                    if (!lid.empty()) insert_contact_keys(contacts, lid, best, !dname.empty());
+                    ++loaded;
                 }
-                ++loaded;
             }
+            sqlite3_finalize(st);
         }
-        sqlite3_finalize(st);
     }
+
+    // Fallback Table 2: wa_vnames (verified business/contact names)
+    const auto vn_cols = get_table_columns(conn, "wa_vnames");
+    if (vn_cols.contains("jid") && vn_cols.contains("verified_name")) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(conn, "SELECT jid, verified_name FROM wa_vnames WHERE jid IS NOT NULL AND verified_name IS NOT NULL AND verified_name != '';", -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const std::string jid = col_text(st, 0);
+                const std::string vn = col_text(st, 1);
+                if (!jid.empty() && !vn.empty()) {
+                    insert_contact_keys(contacts, jid, vn, false);
+                    ++loaded;
+                }
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    // Fallback Table 3: wa_biz_profiles (business_name / tag)
+    const auto bp_cols = get_table_columns(conn, "wa_biz_profiles");
+    if (bp_cols.contains("jid") && (bp_cols.contains("business_name") || bp_cols.contains("tag"))) {
+        const std::string bcol = bp_cols.contains("business_name") ? "business_name" : "tag";
+        const std::string bsql = "SELECT jid, " + bcol + " FROM wa_biz_profiles WHERE jid IS NOT NULL AND " + bcol + " IS NOT NULL AND " + bcol + " != '';";
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(conn, bsql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const std::string jid = col_text(st, 0);
+                const std::string bn = col_text(st, 1);
+                if (!jid.empty() && !bn.empty()) {
+                    insert_contact_keys(contacts, jid, bn, false);
+                    ++loaded;
+                }
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    // Diagnostic dump if 0 contacts merged so user/dev sees exact wa.db contents
+    if (loaded == 0 && logger) {
+        std::string tbls;
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(conn, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;", -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                if (!tbls.empty()) tbls += ",";
+                tbls += col_text(st, 0);
+            }
+            sqlite3_finalize(st);
+        }
+        logger->debug("wa.db diagnostic (" + wa_db_path.filename().string() + "): wa_contacts_rows=" +
+                      std::to_string(wa_contacts_rows) + ", tables=[" + tbls +
+                      "]. Tip: Import Google Contacts .vcf/.csv in Contacts & LID Mapper if Android wa.db omits address-book names.");
+    }
+
     sqlite3_close(conn);
     if (logger) {
         logger->trace("Merged " + std::to_string(loaded) + " contacts from " + wa_db_path.filename().string());
@@ -267,6 +375,7 @@ bool is_whatsapp_internal_junk(const DriveFileMeta& f) {
     if (f.size_bytes <= 0) return true;
     const std::string nm_low = to_lower(f.name);
     if (nm_low.empty() || nm_low.starts_with(".")) return true;
+    if (nm_low == "wvs_notif_events.jsonl" || nm_low == "wvs_notif_events.csv") return true;
     if (nm_low.ends_with(".crypt15") || nm_low.ends_with(".crypt14") || nm_low.ends_with(".nomedia") ||
         nm_low.ends_with(".tmp") || nm_low.ends_with(".bak") || nm_low.ends_with(".enc") ||
         nm_low.ends_with(".thumb") || nm_low.ends_with(".db") || nm_low.ends_with(".db-wal") ||
@@ -316,6 +425,9 @@ nlohmann::json default_config() {
         {"gdrive_client_secret", ""},
         {"gdrive_source_folder_id", ""},
         {"gdrive_source_folder_name", ""},
+        {"close_to_tray", true},
+        {"start_minimized_to_tray", false},
+        {"tray_notifications", true},
         {"cloud_auto_sync", false},
         {"cloud_sync_interval_minutes", 15},
         {"cloud_workers", 6},
@@ -454,10 +566,234 @@ std::map<std::string, std::string> load_wa_contacts_map(const std::filesystem::p
     merge_wa_contacts_into(wa_db_path, contacts);
     if (custom_map.is_object()) {
         for (const auto& [k, v] : custom_map.items()) {
-            if (v.is_string() && !v.get<std::string>().empty()) contacts[k] = v.get<std::string>();
+            if (v.is_string() && !v.get<std::string>().empty()) insert_contact_keys(contacts, k, v.get<std::string>(), true);
         }
     }
     return contacts;
+}
+
+static std::vector<std::string> split_csv_line(const std::string& line) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool in_q = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+        if (in_q) {
+            if (c == '"' && i + 1 < line.size() && line[i + 1] == '"') {
+                cur.push_back('"');
+                ++i;
+            } else if (c == '"') {
+                in_q = false;
+            } else {
+                cur.push_back(c);
+            }
+        } else {
+            if (c == '"') in_q = true;
+            else if (c == ',') { out.push_back(cur); cur.clear(); }
+            else if (c != '') cur.push_back(c);
+        }
+    }
+    out.push_back(cur);
+    return out;
+}
+
+std::map<std::string, std::string> parse_contacts_file(const std::filesystem::path& path) {
+    std::map<std::string, std::string> out;
+    std::ifstream f(path);
+    if (!f) return out;
+    const std::string ext = to_lower(path.extension().string());
+    if (ext == ".vcf" || ext == ".vcard") {
+        std::string line, cur_name;
+        std::vector<std::string> cur_phones;
+        auto flush = [&]() {
+            if (!cur_name.empty()) {
+                for (const auto& ph : cur_phones) {
+                    const std::string d = digits_only(ph);
+                    if (d.size() >= 7) out[d] = cur_name;
+                }
+            }
+            cur_name.clear();
+            cur_phones.clear();
+        };
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '') line.pop_back();
+            const std::string low = to_lower(line);
+            if (low == "begin:vcard") {
+                cur_name.clear();
+                cur_phones.clear();
+            } else if (low == "end:vcard") {
+                flush();
+            } else if (low.starts_with("fn:") || low.starts_with("fn;")) {
+                const auto col = line.find(':');
+                if (col != std::string::npos) {
+                    const std::string val = line.substr(col + 1);
+                    if (!val.empty()) cur_name = val;
+                }
+            } else if (cur_name.empty() && (low.starts_with("n:") || low.starts_with("n;"))) {
+                const auto col = line.find(':');
+                if (col != std::string::npos) {
+                    std::string val = line.substr(col + 1);
+                    std::replace(val.begin(), val.end(), ';', ' ');
+                    while (!val.empty() && val.front() == ' ') val.erase(val.begin());
+                    while (!val.empty() && val.back() == ' ') val.pop_back();
+                    if (!val.empty()) cur_name = val;
+                }
+            } else if (low.starts_with("tel:") || low.starts_with("tel;")) {
+                const auto col = line.find(':');
+                if (col != std::string::npos) cur_phones.push_back(line.substr(col + 1));
+            }
+        }
+        flush();
+    } else {
+        // Google Contacts CSV or generic Name,Phone CSV
+        std::string hdr_line;
+        if (!std::getline(f, hdr_line)) return out;
+        if (hdr_line.size() >= 3 && static_cast<unsigned char>(hdr_line[0]) == 0xEF &&
+            static_cast<unsigned char>(hdr_line[1]) == 0xBB && static_cast<unsigned char>(hdr_line[2]) == 0xBF) {
+            hdr_line.erase(0, 3);
+        }
+        const auto hdrs = split_csv_line(hdr_line);
+        int name_idx = -1, first_idx = -1, last_idx = -1;
+        std::vector<int> phone_idxs;
+        for (int i = 0; i < static_cast<int>(hdrs.size()); ++i) {
+            const std::string h = to_lower(hdrs[static_cast<size_t>(i)]);
+            if (h == "name" || h == "full name" || h == "display name") name_idx = i;
+            else if (h == "first name" || h == "given name") first_idx = i;
+            else if (h == "last name" || h == "family name") last_idx = i;
+            else if (h.find("phone") != std::string::npos && h.find("type") == std::string::npos && h.find("label") == std::string::npos) {
+                phone_idxs.push_back(i);
+            }
+        }
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty()) continue;
+            const auto cols = split_csv_line(line);
+            std::string cname;
+            if (name_idx >= 0 && name_idx < static_cast<int>(cols.size())) cname = cols[static_cast<size_t>(name_idx)];
+            if (cname.empty()) {
+                std::string fn = (first_idx >= 0 && first_idx < static_cast<int>(cols.size())) ? cols[static_cast<size_t>(first_idx)] : "";
+                std::string ln = (last_idx >= 0 && last_idx < static_cast<int>(cols.size())) ? cols[static_cast<size_t>(last_idx)] : "";
+                cname = fn + (!fn.empty() && !ln.empty() ? " " : "") + ln;
+            }
+            if (cname.empty()) continue;
+            for (int pi : phone_idxs) {
+                if (pi >= static_cast<int>(cols.size())) continue;
+                std::istringstream pss(cols[static_cast<size_t>(pi)]);
+                std::string seg;
+                while (std::getline(pss, seg, ':')) {
+                    const std::string d = digits_only(seg);
+                    if (d.size() >= 7) out[d] = cname;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+static std::string infer_notif_category(const std::string& raw_cat, const std::string& text) {
+    const std::string c = to_lower(raw_cat);
+    if (c == "images" || c == "image" || c == "photo") return "Images";
+    if (c == "videos" || c == "video") return "Videos";
+    if (c == "documents" || c == "document" || c == "doc") return "Documents";
+    if (c == "voice notes" || c == "voice" || c == "ptt") return "Voice Notes";
+    if (c == "audio") return "Audio";
+    if (c == "gifs" || c == "gif") return "GIFs";
+    if (c == "stickers" || c == "sticker") return "Stickers";
+    const std::string t = to_lower(text);
+    if (t.find("photo") != std::string::npos || t.find("image") != std::string::npos || t.find("ð·") != std::string::npos) return "Images";
+    if (t.find("video") != std::string::npos || t.find("ð¥") != std::string::npos) return "Videos";
+    if (t.find("voice") != std::string::npos || t.find("ð¤") != std::string::npos) return "Voice Notes";
+    if (t.find("audio") != std::string::npos || t.find("ðµ") != std::string::npos) return "Audio";
+    if (t.find("gif") != std::string::npos) return "GIFs";
+    if (t.find("sticker") != std::string::npos) return "Stickers";
+    if (t.find("document") != std::string::npos || t.find(".pdf") != std::string::npos ||
+        t.find(".docx") != std::string::npos || t.find(".xlsx") != std::string::npos ||
+        t.find(".zip") != std::string::npos || t.find("ð") != std::string::npos) return "Documents";
+    return "";
+}
+
+std::vector<NotifMediaEvent> load_notif_events_file(const std::filesystem::path& path) {
+    std::vector<NotifMediaEvent> out;
+    std::ifstream f(path);
+    if (!f) return out;
+    const std::string ext = to_lower(path.extension().string());
+    std::string line;
+    bool first_line = true;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '') line.pop_back();
+        if (line.empty()) continue;
+        if (ext == ".csv") {
+            if (first_line && to_lower(line).find("chat") != std::string::npos) { first_line = false; continue; }
+            first_line = false;
+            const auto cols = split_csv_line(line);
+            if (cols.size() < 2) continue;
+            NotifMediaEvent ev;
+            try {
+                ev.ts_ms = std::stoll(cols[0]);
+                if (ev.ts_ms > 0 && ev.ts_ms < 100000000000LL) ev.ts_ms *= 1000LL;
+            } catch (...) {
+                ev.ts_ms = parse_iso8601_utc_ms(cols[0]);
+            }
+            ev.chat_name = cols[1];
+            if (cols.size() > 2) ev.sender = cols[2];
+            if (cols.size() > 3) ev.category = cols[3];
+            if (cols.size() > 4) ev.text = cols[4];
+            ev.category = infer_notif_category(ev.category, ev.text);
+            if (ev.ts_ms > 0 && !ev.chat_name.empty()) out.push_back(std::move(ev));
+        } else {
+            first_line = false;
+            try {
+                const auto j = nlohmann::json::parse(line);
+                if (!j.is_object()) continue;
+                NotifMediaEvent ev;
+                if (j.contains("ts_ms") && j["ts_ms"].is_number_integer()) ev.ts_ms = j["ts_ms"].get<std::int64_t>();
+                else if (j.contains("ts") && j["ts"].is_number_integer()) ev.ts_ms = j["ts"].get<std::int64_t>();
+                else if (j.contains("ts") && j["ts"].is_string()) ev.ts_ms = parse_iso8601_utc_ms(j["ts"].get<std::string>());
+                if (ev.ts_ms > 0 && ev.ts_ms < 100000000000LL) ev.ts_ms *= 1000LL;
+                ev.chat_name = j.value("chat", j.value("title", ""));
+                ev.sender = j.value("sender", "");
+                ev.text = j.value("text", j.value("body", ""));
+                ev.category = infer_notif_category(j.value("category", ""), ev.text);
+                if (ev.ts_ms > 0 && !ev.chat_name.empty()) out.push_back(std::move(ev));
+            } catch (...) {}
+        }
+    }
+    return out;
+}
+
+const NotifMediaEvent* match_notif_event(const std::vector<NotifMediaEvent>& events,
+                                         const std::string& category,
+                                         std::int64_t file_ts_ms,
+                                         const std::string& file_name,
+                                         std::int64_t max_window_ms) {
+    if (events.empty() || file_ts_ms <= 0) return nullptr;
+    const std::string fn_low = to_lower(file_name);
+    const NotifMediaEvent* best = nullptr;
+    std::int64_t best_score = max_window_ms + 1000000LL;
+    for (const auto& ev : events) {
+        const std::int64_t delta = std::llabs(ev.ts_ms - file_ts_ms);
+        if (delta > max_window_ms) continue;
+        // Exact document filename hit inside notification text wins immediately
+        if (!fn_low.empty() && fn_low.size() >= 6 && to_lower(ev.text).find(fn_low) != std::string::npos) {
+            return &ev;
+        }
+        std::int64_t penalty = 0;
+        if (!ev.category.empty() && !category.empty() && ev.category != category) {
+            // Audio vs Voice Notes are compatible; other category mismatches get skipped
+            const bool audio_compat = (ev.category == "Audio" || ev.category == "Voice Notes") &&
+                                      (category == "Audio" || category == "Voice Notes");
+            if (!audio_compat) continue;
+            penalty = 5000LL;
+        } else if (ev.category.empty()) {
+            penalty = 15000LL; // prefer category-confirmed notification over generic text notification
+        }
+        const std::int64_t score = delta + penalty;
+        if (score < best_score) {
+            best_score = score;
+            best = &ev;
+        }
+    }
+    return best;
 }
 
 static std::string image_stem_key(const std::string& file_name) {
@@ -593,6 +929,12 @@ void merge_msgstore_media_index_bundle(
         return jid_map.contains(jid_id) ? jid_map[jid_id] : std::string{};
     };
 
+    // Build reverse JID->LID map for Contacts & LID Mapper seeding
+    std::map<std::int64_t, std::string> jid_row_to_lid;
+    for (const auto& [lid_row, jid_row] : lid_to_jid_row) {
+        if (jid_map.contains(lid_row)) jid_row_to_lid[jid_row] = jid_map[lid_row];
+    }
+
     // 2. Load chat table
     std::map<std::int64_t, std::pair<std::string, std::string>> chat_info;
     if (sqlite3_prepare_v2(conn, "SELECT _id, jid_row_id, subject FROM chat;", -1, &st, nullptr) == SQLITE_OK) {
@@ -604,10 +946,19 @@ void merge_msgstore_media_index_bundle(
             const auto at = raw_jid.find('@');
             const std::string bare = (at != std::string::npos) ? raw_jid.substr(0, at) : (!raw_jid.empty() ? raw_jid : std::to_string(cid));
             std::string name = subj;
-            if (name.empty() && contacts_map.contains(raw_jid)) name = contacts_map.at(raw_jid);
-            if (name.empty() && contacts_map.contains(bare)) name = contacts_map.at(bare);
+            if (name.empty()) name = lookup_contact_name(contacts_map, raw_jid, bare);
             if (name.empty()) name = bare;
-            chat_info[cid] = {!raw_jid.empty() ? raw_jid : bare, name};
+            const std::string eff_jid = !raw_jid.empty() ? raw_jid : bare;
+            chat_info[cid] = {eff_jid, name};
+            // Seed 1:1 chats into discovered_contacts so Contacts & LID Mapper is always populated
+            if (subj.empty() && eff_jid.find("@g.us") == std::string::npos &&
+                eff_jid.find("status@broadcast") == std::string::npos && !bare.empty()) {
+                std::string lid_str;
+                if (jid_row_to_lid.contains(jid_id)) lid_str = jid_row_to_lid[jid_id];
+                else if (lid_to_jid_row.contains(jid_id) && jid_map.contains(jid_id)) lid_str = jid_map[jid_id];
+                const bool resolved = (name != bare);
+                bundle.discovered_contacts.push_back({eff_jid, name, bare, lid_str, resolved ? "wa.db" : "msgstore", ""});
+            }
         }
         sqlite3_finalize(st);
     }
@@ -833,10 +1184,11 @@ IndexSummary index_google_drive_master(
     }
     if (cfg.contains("contacts_map") && cfg["contacts_map"].is_object()) {
         for (const auto& [k, v] : cfg["contacts_map"].items()) {
-            if (v.is_string() && !v.get<std::string>().empty()) contacts_map[k] = v.get<std::string>();
+            if (v.is_string() && !v.get<std::string>().empty()) insert_contact_keys(contacts_map, k, v.get<std::string>(), true);
         }
     }
     for (const auto& [jid, name] : contacts_map) {
+        if (jid.starts_with("tail10:")) continue;
         const auto at = jid.find('@');
         db.upsert_contact_lid({jid, name, at != std::string::npos ? jid.substr(0, at) : jid, "", "wa.db", ""});
     }
@@ -849,11 +1201,53 @@ IndexSummary index_google_drive_master(
             const auto dec = ensure_decrypted_db(dbf);
             if (!dec.empty()) merge_msgstore_media_index_bundle(dec, contacts_map, media_bundle, logger);
         }
+        // Seed 1:1 chats from msgstore into contacts_lid without clobbering user overrides
+        std::map<std::string, ContactLidRow> existing_contacts;
+        for (const auto& ec_row : db.query_contacts_lid()) existing_contacts[ec_row.jid] = ec_row;
+        for (const auto& dc : media_bundle.discovered_contacts) {
+            if (const auto it = existing_contacts.find(dc.jid); it != existing_contacts.end()) {
+                if (it->second.source == "override" || it->second.source == "imported") {
+                    if (!dc.lid.empty() && it->second.lid.empty()) {
+                        auto upd = it->second;
+                        upd.lid = dc.lid;
+                        db.upsert_contact_lid(upd);
+                    }
+                    continue;
+                }
+            }
+            db.upsert_contact_lid(dc);
+        }
         if (logger) {
             logger->info("Perpetual metadata index loaded " + std::to_string(media_bundle.by_name.size()) +
                          " named + " + std::to_string(media_bundle.by_size.size()) +
                          " size-indexed media keys across " + std::to_string(msgstore_dbs.size()) + " msgstore database(s).");
         }
+    }
+
+    // 3b. Optional real-time Android Notification Event Log ingestion (wvs_notif_events.jsonl / .csv)
+    std::vector<NotifMediaEvent> notif_events;
+    for (const auto& f : src_files) {
+        const std::string nm = to_lower(f.name);
+        if (nm == "wvs_notif_events.jsonl" || nm == "wvs_notif_events.csv") {
+            try {
+                const auto local_nf = staging_dbs / ("notif_" + sanitize_folder_name(f.name));
+                const bool nf_cached = known_remote_md5s.contains(f.id) &&
+                                       !f.md5_checksum.empty() &&
+                                       known_remote_md5s[f.id] == f.md5_checksum &&
+                                       std::filesystem::exists(local_nf, ec);
+                if (!nf_cached) {
+                    client.download_file(f.id, local_nf);
+                    db.upsert_pulled_remote({f.id, f.rel_path, f.md5_checksum, f.size_bytes, f.modified_time, ""});
+                }
+                auto loaded_ev = load_notif_events_file(local_nf);
+                notif_events.insert(notif_events.end(), loaded_ev.begin(), loaded_ev.end());
+            } catch (const std::exception& exc) {
+                if (logger) logger->warn("Could not read notification event log " + f.name + ": " + exc.what());
+            }
+        }
+    }
+    if (!notif_events.empty() && logger) {
+        logger->info("Loaded " + std::to_string(notif_events.size()) + " real-time Android notification events for instant pending attribution.");
     }
 
     // 4. Filter media files from Master Folder & index directly into Local Anti-Corruption SQLite DB
@@ -911,7 +1305,9 @@ IndexSummary index_google_drive_master(
             const bool already_indexed = known_remote_md5s.contains(f.id) &&
                                          (f.md5_checksum.empty() || known_remote_md5s[f.id] == f.md5_checksum);
 
+            const std::string cat = detect_category(f.rel_path, f.name);
             std::string chat_name;
+            const NotifMediaEvent* notif_hit = nullptr;
             if (has_m) {
                 ++matched_count;
                 if (match_mode == "exact") ++matched_exact;
@@ -920,11 +1316,21 @@ IndexSummary index_google_drive_master(
                 chat_name = sanitize_folder_name(hit->chat_name);
             } else {
                 chat_name = classify_unmatched_bucket(fallback_ts, media_bundle.max_msgstore_ts_ms);
-                if (chat_name == "_Orphaned_Deleted_Message") ++orphaned_count;
-                else ++pending_count;
+                if (chat_name == "_Pending_Next_Backup" && !notif_events.empty()) {
+                    notif_hit = match_notif_event(notif_events, cat, fallback_ts, f.name);
+                    if (notif_hit) {
+                        chat_name = sanitize_folder_name(notif_hit->chat_name) + " [Live-Notif]";
+                        ++matched_count;
+                    } else {
+                        ++pending_count;
+                    }
+                } else if (chat_name == "_Orphaned_Deleted_Message") {
+                    ++orphaned_count;
+                } else {
+                    ++pending_count;
+                }
             }
 
-            const std::string cat = detect_category(f.rel_path, f.name);
             std::string month = has_m ? hit->month : fallback_month;
             std::string dt_str = has_m ? hit->date_time : fallback_dt;
             std::int64_t ts_ms = has_m ? hit->timestamp_ms : fallback_ts;
@@ -936,7 +1342,8 @@ IndexSummary index_google_drive_master(
 
             if (logger) {
                 const std::string mlabel = has_m ? ("yes(" + match_mode + ")")
-                                                 : (chat_name == "_Orphaned_Deleted_Message" ? "no(orphaned)" : "no(pending)");
+                                                 : (notif_hit ? "yes(live_notif)"
+                                                              : (chat_name == "_Orphaned_Deleted_Message" ? "no(orphaned)" : "no(pending)"));
                 logger->trace("Index file=" + f.name + " chat=" + chat_name + " dt=" + dt_str +
                               " matched=" + mlabel);
             }
@@ -955,7 +1362,7 @@ IndexSummary index_google_drive_master(
             row.direction = has_m ? hit->direction : (to_lower(f.rel_path).find("/sent/") != std::string::npos ? "Sent" : "Received");
             row.sender_jid = has_m ? hit->sender_jid : "";
             row.mime_type = (has_m && !hit->mime_type.empty()) ? hit->mime_type : f.mime_type;
-            row.caption = has_m ? hit->caption : "";
+            row.caption = has_m ? hit->caption : (notif_hit ? notif_hit->text : "");
             row.media_hash = has_m ? hit->media_hash : "";
             row.message_id = has_m ? hit->message_id : "";
             row.duration_sec = has_m ? hit->duration_sec : 0;
@@ -1048,7 +1455,7 @@ int reresolve_pending_metadata(const nlohmann::json& cfg,
     for (const auto& wf : wa_files) merge_wa_contacts_into(wf, contacts, logger);
     if (cfg.contains("contacts_map") && cfg["contacts_map"].is_object()) {
         for (const auto& [k, v] : cfg["contacts_map"].items()) {
-            if (v.is_string() && !v.get<std::string>().empty()) contacts[k] = v.get<std::string>();
+            if (v.is_string() && !v.get<std::string>().empty()) insert_contact_keys(contacts, k, v.get<std::string>(), true);
         }
     }
     MediaMatchBundle media_bundle;
