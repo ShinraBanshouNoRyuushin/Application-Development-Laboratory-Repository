@@ -236,20 +236,30 @@ def main():
     # 4. S01-S06 Live Complex Searches through real Windows qBittorrent nova2.py
     live_ok = True
     if nova2_path and os.path.isfile(nova2_path) and engines_dir and os.path.isdir(engines_dir):
+        from datetime import datetime, timedelta, timezone
+        _now_utc = datetime.now(timezone.utc)
+        _d0 = _now_utc.strftime("%d-%m-%Y")
+        _d1 = (_now_utc - timedelta(days=1)).strftime("%d-%m-%Y")
+        _d2 = (_now_utc - timedelta(days=2)).strftime("%d-%m-%Y")
+        _d7 = (_now_utc - timedelta(days=7)).strftime("%d-%m-%Y")
+        _d30 = (_now_utc - timedelta(days=30)).strftime("%d-%m-%Y")
+        _d35 = (_now_utc - timedelta(days=35)).strftime("%d-%m-%Y")
+        _iso_hi = _now_utc.strftime("%Y-%m-%d 06:00")
+        _iso_lo = (_now_utc - timedelta(days=1)).strftime("%Y-%m-%d 18:00")
         live_queries = [
-            ("S01_7day_no_al", "erai-raws | subsplease | toonshub | varyg 1080p -batch -f 06-12-2026 -t 30-11-2026"),
-            ("S01_7day_with_al", "erai-raws | subsplease | toonshub | varyg 1080p -al -batch -f 06-12-2026 -t 30-11-2026"),
-            ("S02_batch_no_al", "erai-raws | subsplease | toonshub | varyg 1080p batch -f 06-12-2026 -t 01-11-2026"),
-            ("S02_batch_with_al", "erai-raws | subsplease | toonshub | varyg 1080p -al batch -f 06-12-2026 -t 01-11-2026"),
-            ("S03_subday_iso_reversed_al", "erai-raws | subsplease | toonshub | varyg 1080p -al -batch -t 2026-12-06 06:00 -f 2026-12-05 18:00"),
-            ("S04_today_no_al", "-f 06-12-2026"),
-            ("S04_bare_al_default", "-al -f 06-12-2026"),
-            ("S05_deep_30d_bisect_al", "subsplease 1080p -al -f 05-11-2026 -t 01-11-2026"),
-            ("S06_judas_ember_asw_no_al", "judas | ember | asw 1080p -f 06-12-2026 -t 01-11-2026"),
-            ("S06_judas_ember_asw_with_al", "judas | ember | asw 1080p -al -f 06-12-2026 -t 01-11-2026"),
-            ("I14_dec6_7_with_al", "erai-raws | subsplease | toonshub | varyg 1080p -al -batch -f 07-12-2026 -t 06-12-2026"),
-            ("I14_dec5_6_with_al", "erai-raws | subsplease | toonshub | varyg 1080p -al -batch -f 06-12-2026 -t 05-12-2026"),
-            ("I14_dec5_6_no_al", "erai-raws | subsplease | toonshub | varyg 1080p -batch -f 06-12-2026 -t 05-12-2026"),
+            ("S01_7day_no_al", f"erai-raws | subsplease | toonshub | varyg 1080p -batch -f {_d0} -t {_d7}"),
+            ("S01_7day_with_al", f"erai-raws | subsplease | toonshub | varyg 1080p -al -batch -f {_d0} -t {_d7}"),
+            ("S02_batch_no_al", f"erai-raws | subsplease | toonshub | varyg 1080p batch -f {_d0} -t {_d30}"),
+            ("S02_batch_with_al", f"erai-raws | subsplease | toonshub | varyg 1080p -al batch -f {_d0} -t {_d30}"),
+            ("S03_subday_iso_reversed_al", f"erai-raws | subsplease | toonshub | varyg 1080p -al -batch -t {_iso_hi} -f {_iso_lo}"),
+            ("S04_today_no_al", f"-f {_d0}"),
+            ("S04_bare_al_default", f"-al -f {_d0}"),
+            ("S05_deep_30d_bisect_al", f"subsplease 1080p -al -f {_d30} -t {_d35}"),
+            ("S06_judas_ember_asw_no_al", f"judas | ember | asw 1080p -f {_d0} -t {_d30}"),
+            ("S06_judas_ember_asw_with_al", f"judas | ember | asw 1080p -al -f {_d0} -t {_d30}"),
+            ("I14_dec6_7_with_al", f"erai-raws | subsplease | toonshub | varyg 1080p -al -batch -f {_d0} -t {_d1}"),
+            ("I14_dec5_6_with_al", f"erai-raws | subsplease | toonshub | varyg 1080p -al -batch -f {_d1} -t {_d2}"),
+            ("I14_dec5_6_no_al", f"erai-raws | subsplease | toonshub | varyg 1080p -batch -f {_d1} -t {_d2}"),
         ]
         by_key = {}
         for idx_q, (key, q) in enumerate(live_queries):
@@ -344,20 +354,21 @@ def main():
             if not subset_ok:
                 live_ok = False
 
-        # Check specific high-signal assertions on S01_7day
+        # Check specific high-signal assertions on S01_7day (date-agnostic across seasons)
+        s01_off = set(by_key["S01_7day_no_al"]["names"])
         s01_on = set(by_key["S01_7day_with_al"]["names"])
         ranma_leaks = [n for n in s01_on if "ranma" in n.lower()]
         jojo_leaks = [n for n in s01_on if "steel ball run" in n.lower()]
-        magic_bili = [n for n in s01_on if "magic repo man s01e10 1080p bili" in n.lower()]
         report["live_stress_assertions"] = {
+            "S01_7day_no_al_count": len(s01_off),
+            "S01_7day_with_al_count": len(s01_on),
             "S01_ranma_leaks": ranma_leaks,
             "S01_jojo_steel_ball_run_leaks": jojo_leaks,
-            "S01_magic_repo_man_bili_recovered": len(magic_bili) > 0,
             "S03_subday_count": by_key["S03_subday_iso_reversed_al"]["count"],
             "S04_bare_al_count": by_key["S04_bare_al_default"]["count"],
             "S05_deep_30d_bisect_count": by_key["S05_deep_30d_bisect_al"]["count"],
         }
-        if ranma_leaks or jojo_leaks or not magic_bili:
+        if ranma_leaks or jojo_leaks or len(s01_off) == 0:
             live_ok = False
 
     # 5. A01-A07 Fail-Fast qBittorrent UI Alarm System Tests (all 7 triggers verified)
