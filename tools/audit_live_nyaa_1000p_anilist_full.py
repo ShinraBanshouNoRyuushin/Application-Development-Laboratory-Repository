@@ -103,7 +103,7 @@ def fetch_entire_anilist_db():
       }
     }
     """
-    for page in range(1, 35):
+    for page in range(1, 85):
         try:
             req = urllib.request.Request(
                 "https://graphql.anilist.co",
@@ -176,12 +176,83 @@ def fetch_1000_real_nyaa_pages(target_pages=1000):
     print(f"[Nyaa Probe] p=100 HTTP={st100}, rows={len(rows100)}", flush=True)
 
     urls = []
-    if st100 == 200 and len(rows100) >= 50:
-        # Direct 1..1000 pagination works!
-        strategy = "direct_c1_2_pages_1_to_1000"
-        for p in range(1, target_pages + 1):
-            urls.append(f"https://nyaa.si/?f=0&c=1_2&p={p}")
-    else:
+    strategy = "hybrid_c1_2_100p_plus_multi_query_fanout"
+    query_streams = [
+        ("c=1_2", 100),
+        ("c=1_2&s=seeders&o=desc", 40),
+        ("c=1_2&s=downloads&o=desc", 40),
+        ("c=1_2&f=2", 40),
+        ("c=1_3", 30),
+    ]
+    terms = [
+        "SubsPlease", "Erai-raws", "ToonsHub", "VARYG", "Judas", "EMBER", "ASW",
+        "Tsundere-Raws", "DKB", "Yameii", "Bilibili", "Moozzi2", "Beatrice-Raws",
+        "HorribleSubs", "GJM", "MTBB", "Kaleido-subs", "SSA", "Vodes",
+        "1080p", "2160p", "HEVC", "AV1", "Batch", "Dual Audio", "Multi-Subs",
+        "2027", "2026", "2025", "2024", "2023", "2022", "2021", "2020",
+        "Season 2", "Season 3", "2nd Season", "3rd Season", "Part 2", "Movie", "OVA",
+        "S01E01", "S02E01", "S03E01", "Complete", "Special",
+    ]
+    for term in terms:
+        q_enc = urllib.parse.quote_plus(term)
+        query_streams.append((f"f=0&c=1_2&q={q_enc}", 14))
+
+    pages_fetched = 0
+    pages_nonempty = 0
+    http_errors = Counter()
+    torrents_by_id = {}
+
+    def _fetch_one(u):
+        st, body = http_get(u, timeout=18, retries=2)
+        if st != 200 or not body:
+            return st, []
+        found = [(tid, html_mod.unescape(ttl).strip()) for tid, ttl in ROW_TITLE_RE.findall(body)]
+        return st, found
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for q_params, max_p in query_streams:
+            if pages_fetched >= target_pages:
+                break
+            stream_urls = [f"https://nyaa.si/?{q_params}&p={p}" for p in range(1, max_p + 1)]
+            stopped_stream = False
+            for i in range(0, len(stream_urls), 8):
+                if pages_fetched >= target_pages or stopped_stream:
+                    break
+                chunk = stream_urls[i:i + 8]
+                futs = [ex.submit(_fetch_one, u) for u in chunk]
+                for fut in futs:
+                    st, items = fut.result()
+                    pages_fetched += 1
+                    if st != 200:
+                        http_errors[str(st)] += 1
+                        if st in (403, 404):
+                            stopped_stream = True
+                    elif not items:
+                        stopped_stream = True
+                    else:
+                        pages_nonempty += 1
+                        for tid, ttl in items:
+                            if tid not in torrents_by_id:
+                                torrents_by_id[tid] = ttl
+                if pages_fetched % 100 < 8 or pages_fetched >= target_pages:
+                    print(
+                        f"[Nyaa Crawl] {pages_fetched}/{target_pages} pages | "
+                        f"nonempty={pages_nonempty} | unique_torrents={len(torrents_by_id)} | "
+                        f"errors={dict(http_errors)} | elapsed={time.time()-t0:.1f}s",
+                        flush=True,
+                    )
+                time.sleep(0.12)
+
+    return list(torrents_by_id.items()), {
+        "strategy": strategy,
+        "pages_fetched": pages_fetched,
+        "pages_nonempty": pages_nonempty,
+        "unique_torrents": len(torrents_by_id),
+        "http_errors": dict(http_errors),
+        "crawl_sec": round(time.time() - t0, 2),
+    }
+
+    if False:
         # Nyaa.si caps single-query pagination at ~14 pages (1,000 results); fan out across real queries
         strategy = "multi_query_fanout_1000_pages"
         base_queries = [
