@@ -54,6 +54,9 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp, ec);
 
+    QApplication app(argc, argv);
+    app.setStyleSheet(wvs::dark_stylesheet());
+
     try {
         // 1. PKCE, Drive ID parser, client_secret.json loader
         auto [verifier, challenge] = wvs::generate_pkce_pair();
@@ -278,8 +281,6 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
         }
 
         // 3. Offscreen Qt6 GUI + All 5 Tabs + v3.5.0 Feature Assertions + Visual Capture
-        QApplication app(argc, argv);
-        app.setStyleSheet(wvs::dark_stylesheet());
         auto cfg = wvs::default_config();
         cfg["local_cache_dir"] = tmp.string();
         cfg["window_width"] = 1320;
@@ -372,10 +373,14 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
 
             // Verify Hover Mini-Viewer popup on Vault Explorer image row
             int img_row = 0;
-            for (int r = 0; r < exp_tbl->rowCount(); ++r) {
-                if (exp_tbl->item(r, 1) && exp_tbl->item(r, 1)->text() == "IMG-20261230-WA0001.png") {
-                    img_row = r;
-                    break;
+            bool found_img = false;
+            for (int r = 0; r < exp_tbl->rowCount() && !found_img; ++r) {
+                for (int c = 0; c < exp_tbl->columnCount(); ++c) {
+                    if (exp_tbl->item(r, c) && exp_tbl->item(r, c)->text() == "IMG-20261230-WA0001.png") {
+                        img_row = r;
+                        found_img = true;
+                        break;
+                    }
                 }
             }
             win.trigger_hover_preview_now(false, img_row, win.mapToGlobal(QPoint(520, 260)));
