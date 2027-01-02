@@ -27,10 +27,12 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout qbittorrent-nyaasi-anilist
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          ref: qbittorrent-nyaasi-anilist
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -44,7 +46,7 @@ jobs:
 
       - name: Upload Live 1,000-Page Audit Report Artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: live_1000p_anilist_full_audit
           path: live_1000p_anilist_full_audit.json
