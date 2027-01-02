@@ -2940,6 +2940,17 @@ def _extract_subtitle_prefixes(raw_title):
 
 
 class AniListTitleMatcher(object):
+    _ABBREV_GENERIC = frozenset({
+        "the", "and", "for", "with", "from", "into", "that", "this", "your", "our", "his", "her",
+        "world", "story", "magic", "school", "academy", "season", "episode", "movie", "special",
+        "part", "cour", "series", "complete", "collection", "anime", "ova", "ona", "new", "life",
+        "love", "girl", "girls", "boy", "boys", "hero", "king", "queen", "prince", "princess",
+        "knight", "sword", "dragon", "demon", "saint", "witch", "isekai", "another", "other",
+        "strongest", "weakest", "slow", "high", "dark", "black", "white", "blue", "red", "star",
+    })
+    _ABBREV_PARTICLES = frozenset({
+        "to", "ni", "no", "wa", "ga", "wo", "de", "na", "la", "le", "of", "in", "on", "at", "by", "or", "a", "an", "the",
+    })
     """Matches Nyaa.si torrent names against configured AniList anime titles.
 
     v3.2 Hardened Architecture (3-Edge-Case Defense):
@@ -3293,6 +3304,48 @@ class AniListTitleMatcher(object):
             list(self._cjk_terms.items()),
             key=lambda x: (-len(x[0]), x[0]),
         )
+        # v4.8.2 lossless inverted indices for O(1)/O(k) full-DB matching (21k+ anime / 211k+ titles)
+        _latin_wfreq = {}
+        _latin_split_cache = []
+        for _pad, _v, _s in self._latin_terms_list:
+            _ws = _v.split()
+            _latin_split_cache.append(_ws)
+            for _w in set(_ws):
+                _latin_wfreq[_w] = _latin_wfreq.get(_w, 0) + 1
+        self._latin_by_rarest_word = {}
+        self._latin_by_head2 = {}
+        self._long_latin_by_word = {}
+        _abbrev_generic = self._ABBREV_GENERIC
+        _abbrev_particles = self._ABBREV_PARTICLES
+        for _ord_idx, ((_pad, _v, _s), _ws) in enumerate(zip(self._latin_terms_list, _latin_split_cache)):
+            if _ws:
+                _rw = min(_ws, key=lambda w: (_latin_wfreq[w], -len(w)))
+                self._latin_by_rarest_word.setdefault(_rw, []).append((_ord_idx, _pad, _v, _s))
+            if len(_ws) >= 4:
+                self._latin_by_head2.setdefault((_ws[0], _ws[1]), []).append((_v, _s))
+            if len(_ws) >= 6:
+                for _w in set(_ws):
+                    if len(_w) >= 4 and _w not in _abbrev_generic and _w not in _abbrev_particles:
+                        self._long_latin_by_word.setdefault(_w, []).append((_pad, _v, _s))
+
+        _cjk_bgfreq = {}
+        for _cterm, _cs in self._cjk_terms_list:
+            if len(_cterm) >= 2:
+                for _bi in range(len(_cterm) - 1):
+                    _bg = _cterm[_bi:_bi + 2]
+                    _cjk_bgfreq[_bg] = _cjk_bgfreq.get(_bg, 0) + 1
+        self._cjk_by_rarest_bigram = {}
+        self._cjk_tiny_list = []
+        for _ord_idx, (_cterm, _cs) in enumerate(self._cjk_terms_list):
+            if len(_cterm) < 2:
+                self._cjk_tiny_list.append((_ord_idx, _cterm, _cs))
+            else:
+                _rbg = min(
+                    (_cterm[_bi:_bi + 2] for _bi in range(len(_cterm) - 1)),
+                    key=lambda b: _cjk_bgfreq[b],
+                )
+                self._cjk_by_rarest_bigram.setdefault(_rbg, []).append((_ord_idx, _cterm, _cs))
+
         self._entry_meta_by_id = {
             str(ent["id"]): {
                 "id": ent["id"],
@@ -3303,15 +3356,27 @@ class AniListTitleMatcher(object):
             }
             for ent in structured_entries if ent.get("id") is not None
         }
+        self._fuzzy_latin_lens = [len(lv) for lv in self._fuzzy_latin]
+        self._fuzzy_romaji_lens = [len(rv) for rv in self._fuzzy_romaji]
         self._trigram_latin = {}
         self._trigram_romaji = {}
         if ANILIST_NGRAM_PREFILTER:
+            _tg_l = {}
             for idx_l, lv in enumerate(self._fuzzy_latin):
                 for tg in _trigrams(lv):
-                    self._trigram_latin.setdefault(tg, []).append(idx_l)
+                    _tg_l.setdefault(tg, []).append(idx_l)
+            self._trigram_latin = {
+                tg: (frozenset(lst) if len(lst) > 256 else tuple(lst))
+                for tg, lst in _tg_l.items()
+            }
+            _tg_r = {}
             for idx_r, rv in enumerate(self._fuzzy_romaji):
                 for tg in _trigrams(rv):
-                    self._trigram_romaji.setdefault(tg, []).append(idx_r)
+                    _tg_r.setdefault(tg, []).append(idx_r)
+            self._trigram_romaji = {
+                tg: (frozenset(lst) if len(lst) > 256 else tuple(lst))
+                for tg, lst in _tg_r.items()
+            }
 
     def _season_compatible(self, torrent_season, allowed_seasons):
         """Return True iff torrent_season is compatible with allowed_seasons under strict_season_match."""
@@ -3400,8 +3465,8 @@ class AniListTitleMatcher(object):
                 meta["is_unwatched"] = (meta["torrent_ep"] > em["progress"])
         return sc, term, meta
 
-    def _ngram_candidates(self, query_str, pool, index_map):
-        """Shortlist fuzzy candidates via 3-gram overlap + length ratio bound."""
+    def _ngram_candidates(self, query_str, pool, index_map, pool_lens=None):
+        """Shortlist fuzzy candidates via lossless pigeonhole 3-gram prefix filtering + length bound."""
         if not ANILIST_NGRAM_PREFILTER or not index_map or len(pool) <= 64:
             return pool
         qlen = len(query_str)
@@ -3409,18 +3474,40 @@ class AniListTitleMatcher(object):
             return pool
         min_len = int(qlen * self.min_ratio)
         max_len = int(qlen / max(0.01, self.min_ratio)) + 1
-        hits = {}
         q_tgs = _trigrams(query_str)
-        for tg in q_tgs:
-            for idx in index_map.get(tg, ()):
-                hits[idx] = hits.get(idx, 0) + 1
         min_shared = max(1, int(len(q_tgs) * max(0.25, self.min_ratio - 0.35)))
+        postings = [index_map[tg] for tg in q_tgs if tg in index_map]
+        m = len(postings)
+        if m < min_shared:
+            return ()
+        postings.sort(key=len)
+        prefix_n = m - min_shared + 1
+        lens = pool_lens if pool_lens is not None else [len(x) for x in pool]
+        hits = {}
+        for p in postings[:prefix_n]:
+            for idx in p:
+                clen = lens[idx]
+                if min_len <= clen <= max_len:
+                    hits[idx] = hits.get(idx, 0) + 1
+        if not hits:
+            return ()
+        tail = postings[prefix_n:]
+        tail_len = len(tail)
         out = []
         for idx, cnt in hits.items():
             if cnt >= min_shared:
-                cand = pool[idx]
-                if min_len <= len(cand) <= max_len:
-                    out.append(cand)
+                out.append(pool[idx])
+            elif cnt + tail_len >= min_shared:
+                rem = tail_len
+                for tp in tail:
+                    if idx in tp:
+                        cnt += 1
+                        if cnt >= min_shared:
+                            out.append(pool[idx])
+                            break
+                    rem -= 1
+                    if cnt + rem < min_shared:
+                        break
         return out
 
     def _compute_match_details(self, torrent_name):
@@ -3436,16 +3523,44 @@ class AniListTitleMatcher(object):
         core_pad = " " + core_norm + " "
         full_pad = " " + full_norm + " "
 
-        # 1. Exact 100% fast-path checks (season-aligned)
-        for term, seasons in self._cjk_terms_list:
-            if (term in core_norm or term in full_norm) and self._season_compatible(torrent_season, seasons):
-                return 100.0, self._format_label(term, torrent_season=torrent_season, torrent_part=torrent_part)
+        # 1. Exact 100% fast-path checks (season-aligned, lossless inverted-index lookup)
+        if self._cjk_terms_list and (_has_cjk(core_norm) or _has_cjk(full_norm)):
+            cjk_cands = list(self._cjk_tiny_list)
+            seen_bg = set()
+            for _src in (core_norm, full_norm):
+                _n = len(_src)
+                if _n >= 2:
+                    for _bi in range(_n - 1):
+                        seen_bg.add(_src[_bi:_bi + 2])
+            _cjk_idx = self._cjk_by_rarest_bigram
+            for _bg in seen_bg:
+                _bucket = _cjk_idx.get(_bg)
+                if _bucket:
+                    cjk_cands.extend(_bucket)
+            if cjk_cands:
+                if len(cjk_cands) > 1:
+                    cjk_cands.sort(key=lambda x: x[0])
+                for _ord, term, seasons in cjk_cands:
+                    if (term in core_norm or term in full_norm) and self._season_compatible(torrent_season, seasons):
+                        return 100.0, self._format_label(term, torrent_season=torrent_season, torrent_part=torrent_part)
         if core_head_norm in self._cjk_short and self._season_compatible(torrent_season, self._cjk_short[core_head_norm]):
             return 100.0, self._format_label(core_head_norm, torrent_season=torrent_season, torrent_part=torrent_part)
-        for padded, variant, seasons in self._latin_terms_list:
-            if padded in core_pad or padded in full_pad:
-                if self._season_compatible(torrent_season, seasons) or (variant in self._subtitled_variants):
-                    return 100.0, self._format_label(variant, torrent_season=torrent_season, torrent_part=torrent_part)
+        if self._latin_by_rarest_word:
+            q_words = set(core_norm.split())
+            q_words.update(full_norm.split())
+            latin_cands = []
+            _l_idx = self._latin_by_rarest_word
+            for _w in q_words:
+                _bucket = _l_idx.get(_w)
+                if _bucket:
+                    latin_cands.extend(_bucket)
+            if latin_cands:
+                if len(latin_cands) > 1:
+                    latin_cands.sort(key=lambda x: x[0])
+                for _ord, padded, variant, seasons in latin_cands:
+                    if padded in core_pad or padded in full_pad:
+                        if self._season_compatible(torrent_season, seasons) or (variant in self._subtitled_variants):
+                            return 100.0, self._format_label(variant, torrent_season=torrent_season, torrent_part=torrent_part)
         for seg in segments:
             if seg in self._latin_short and self._season_compatible(torrent_season, self._latin_short[seg]):
                 return 100.0, self._format_label(seg, "exact-word", torrent_season=torrent_season, torrent_part=torrent_part)
@@ -3484,7 +3599,7 @@ class AniListTitleMatcher(object):
             for rseg in romaji_segments:
                 if not rseg:
                     continue
-                for rvar in self._ngram_candidates(rseg, self._fuzzy_romaji, self._trigram_romaji):
+                for rvar in self._ngram_candidates(rseg, self._fuzzy_romaji, self._trigram_romaji, self._fuzzy_romaji_lens):
                     orig_var = self._fuzzy_romaji_map.get(rvar, rvar)
                     if not self._season_compatible(torrent_season, (self._latin_terms.get(orig_var) if orig_var in self._latin_terms else self._latin_short.get(orig_var))):
                         continue
@@ -3510,7 +3625,7 @@ class AniListTitleMatcher(object):
                         if best_pct >= self.threshold_pct:
                             return best_pct, best_term
             else:
-                for lvar in self._ngram_candidates(seg, self._fuzzy_latin, self._trigram_latin):
+                for lvar in self._ngram_candidates(seg, self._fuzzy_latin, self._trigram_latin, self._fuzzy_latin_lens):
                     if not self._season_compatible(torrent_season, (self._latin_terms.get(lvar) if lvar in self._latin_terms else self._latin_short.get(lvar))):
                         continue
                     pct = _fuzzy_similarity_pct(lvar, seg, self.min_ratio)
@@ -3525,12 +3640,18 @@ class AniListTitleMatcher(object):
         for seg in segments:
             if not seg or _has_cjk(seg):
                 continue
-            if len(seg) < 16 or len(seg.split()) < 3:
+            if len(seg) < 16:
+                continue
+            seg_ws = seg.split()
+            if len(seg_ws) < 3:
+                continue
+            head_cands = self._latin_by_head2.get((seg_ws[0], seg_ws[1]))
+            if not head_cands:
                 continue
             seg_prefix = seg + " "
             matched_variants = []
             matched_by_season = {}
-            for _padded, lvar, lseasons in self._latin_terms_list:
+            for lvar, lseasons in head_cands:
                 if len(lvar) >= len(seg) + 4 and lvar.startswith(seg_prefix):
                     if not self._season_compatible(torrent_season, lseasons):
                         continue
@@ -3553,30 +3674,29 @@ class AniListTitleMatcher(object):
 
         # 5. v4.8.1: Safe unique-owner contiguous-phrase match for hyper-abbreviated seasonal LN titles
         #    (e.g. "[SubsPlease] Tensei Elf - 01" -> "Majutsu wo Kiwamete Tabi ni Deta Tensei Elf, ...")
-        _abbrev_generic = {
-            "the", "and", "for", "with", "from", "into", "that", "this", "your", "our", "his", "her",
-            "world", "story", "magic", "school", "academy", "season", "episode", "movie", "special",
-            "part", "cour", "series", "complete", "collection", "anime", "ova", "ona", "new", "life",
-            "love", "girl", "girls", "boy", "boys", "hero", "king", "queen", "prince", "princess",
-            "knight", "sword", "dragon", "demon", "saint", "witch", "isekai", "another", "other",
-            "strongest", "weakest", "slow", "high", "dark", "black", "white", "blue", "red", "star",
-        }
+        _abbrev_generic = self._ABBREV_GENERIC
+        _particles = self._ABBREV_PARTICLES
         for seg in segments:
             if not seg or _has_cjk(seg):
                 continue
             seg_words = seg.split()
             if len(seg_words) < 2 or len(seg) < 10:
                 continue
-            _particles = {"to", "ni", "no", "wa", "ga", "wo", "de", "na", "la", "le", "of", "in", "on", "at", "by", "or", "a", "an", "the"}
             if len(seg_words) == 2 and any(w in _particles or w in _abbrev_generic or len(w) < 3 for w in seg_words):
                 continue
-            if not any(len(w) >= 4 and w not in _abbrev_generic and w not in _particles for w in seg_words):
+            anchors = [w for w in seg_words if len(w) >= 4 and w not in _abbrev_generic and w not in _particles]
+            if not anchors:
+                continue
+            _long_idx = self._long_latin_by_word
+            best_w = min(anchors, key=lambda w: len(_long_idx.get(w, ())))
+            phrase_pool = _long_idx.get(best_w)
+            if not phrase_pool:
                 continue
             seg_pad = " " + seg + " "
             phrase_variants = []
             phrase_by_season = {}
-            for padded, lvar, lseasons in self._latin_terms_list:
-                if len(lvar.split()) < 6 or len(lvar) < len(seg) + 10:
+            for padded, lvar, lseasons in phrase_pool:
+                if len(lvar) < len(seg) + 10:
                     continue
                 if seg_pad in padded:
                     if not self._season_compatible(torrent_season, lseasons):
@@ -3609,9 +3729,21 @@ class AniListTitleMatcher(object):
         core_head_norm, core_norm, full_norm, segments = _extract_torrent_surfaces(torrent_name)
         core_pad = " " + core_norm + " "
         full_pad = " " + full_norm + " "
-        for padded, variant, seasons in self._latin_terms_list:
-            if (padded in core_pad or padded in full_pad) and seasons is not None and t_season not in seasons:
-                return t_season, variant
+        if self._latin_by_rarest_word:
+            q_words = set(core_norm.split())
+            q_words.update(full_norm.split())
+            cands = []
+            _l_idx = self._latin_by_rarest_word
+            for _w in q_words:
+                _bucket = _l_idx.get(_w)
+                if _bucket:
+                    cands.extend(_bucket)
+            if cands:
+                if len(cands) > 1:
+                    cands.sort(key=lambda x: x[0])
+                for _ord, padded, variant, seasons in cands:
+                    if (padded in core_pad or padded in full_pad) and seasons is not None and t_season not in seasons:
+                        return t_season, variant
         for seg in segments:
             if seg in self._prefix_exact:
                 seasons = self._prefix_exact[seg]
