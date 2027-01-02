@@ -2423,7 +2423,7 @@ _SEASON_TAIL_RE = re.compile(
     r'^(?P<base>.+?)\s+(?:(?P<ord>\d+)(?:st|nd|rd|th)\s+season|season\s+(?P<snum>\d+)|s0?(?P<sshort>\d+)|(?P<roman>ii|iii|iv|v))$'
 )
 _PART_TAIL_RE = re.compile(r'^(?P<base>.+?)\s+(?:part|cour)\s+\d+$')
-_ROMAN_TO_INT = {"ii": 2, "iii": 3, "iv": 4, "v": 5}
+_ROMAN_TO_INT = {"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8}
 _INT_TO_ROMAN = {2: "ii", 3: "iii", 4: "iv", 5: "v"}
 
 
@@ -2531,13 +2531,30 @@ def _extract_torrent_surfaces(torrent_name):
     # Strip CRC32 hashes like [A1B2C3D4] from all surfaces so hex hashes never false-match
     s_no_crc = _CRC_BRACKET_RE.sub(" ", s)
 
-    # Strip leading [ReleaseGroup] / (ReleaseGroup) tags
+    # Strip leading [ReleaseGroup] / (ReleaseGroup) tag (at most ONE release-group tag,
+    # plus any subsequent leading tags ONLY if they are technical metadata, so bracketed
+    # anime titles like "[SubsPlease] [Oshi no Ko] - 01" are preserved intact!)
     s_no_lead = s_no_crc
-    while True:
-        updated = _LEAD_BRACKET_RE.sub("", s_no_lead, count=1)
-        if updated == s_no_lead:
-            break
-        s_no_lead = updated
+    m_first = _LEAD_BRACKET_RE.match(s_no_lead)
+    if m_first:
+        rem_after_first = s_no_lead[m_first.end():]
+        _rem_stripped = rem_after_first.strip()
+        _rem_starts_ep_or_season = bool(
+            re.match(r'^(?:S0?\d{1,2}E\d|Season\s+\d|\d{1,2}(?:st|nd|rd|th)\s+Season\b|-\s*\d{1,3}\b)', _rem_stripped, re.IGNORECASE)
+        )
+        if _rem_stripped and not _rem_starts_ep_or_season:
+            s_no_lead = rem_after_first
+            while True:
+                m_next = _LEAD_BRACKET_RE.match(s_no_lead)
+                if not m_next:
+                    break
+                tok_next = m_next.group(0).strip()
+                if _TECH_BRACKET_RE.fullmatch(tok_next):
+                    rem_next = s_no_lead[m_next.end():]
+                    if rem_next.strip():
+                        s_no_lead = rem_next
+                        continue
+                break
 
     # Full surface keeps parenthesized alternate titles while removing leading group and CRC
     full_norm = _normalize_title_text(s_no_lead)
@@ -2546,10 +2563,16 @@ def _extract_torrent_surfaces(torrent_name):
     core_raw = _TECH_BRACKET_RE.sub(" ", s_no_lead)
     core_norm = _normalize_title_text(core_raw)
 
-    # Head surface stops before episode / SxxExx / resolution tokens
+    # Head surface stops before episode / SxxExx / resolution tokens and strips batch qualifiers
     ep_m = _EP_SPLIT_RE.search(core_raw)
     head_raw = core_raw[:ep_m.start()] if ep_m else core_raw
-    core_head_norm = _normalize_title_text(head_raw) or core_norm
+    head_clean = re.sub(
+        r'\s*(?:\(\s*(?:complete(?:\s+series|\s+collection)?|full\s+series|batch|seasons?\s+\d+(?:\s*[-~]\s*\d+)?|s0?\d+(?:\s*[-~]\s*s?0?\d+)?)\s*\)|\b(?:complete\s+series|complete\s+collection|full\s+series)\b)',
+        ' ',
+        head_raw,
+        flags=re.IGNORECASE,
+    )
+    core_head_norm = _normalize_title_text(head_clean) or _normalize_title_text(head_raw) or core_norm
 
     # Build clean title segments for percentage similarity matching (main head, dual-title splits, paren alt titles)
     segments = []
@@ -2596,7 +2619,8 @@ _ENTRY_SEASON_RE = re.compile(
     r'(?:\b(?P<ord>\d{1,2})(?:st|nd|rd|th)\s+season\b|'
     r'\bseason\s+(?P<snum>\d{1,2})\b|'
     r'\bs0?(?P<sshort>\d{1,2})\b|'
-    r'\s+(?P<roman>ii|iii|iv|v)$)',
+    r'\s+(?P<ord_end>2nd|3rd|4th|5th|6th|7th|8th)$|'
+    r'\s+(?P<roman>ii|iii|iv|v|vi|vii|viii)$)',
     re.IGNORECASE,
 )
 _GENERIC_SYNONYM_STOPWORDS = frozenset({
@@ -2655,9 +2679,12 @@ def _extract_season_number_from_torrent(torrent_name):
         if 1 <= n <= 20:
             return n
     core_head, _, _, _ = _extract_torrent_surfaces(torrent_name)
-    m_rom = re.search(r'\s+(ii|iii|iv|v)$', core_head)
+    m_rom = re.search(r'\s+(ii|iii|iv|v|vi|vii|viii)$', core_head)
     if m_rom:
         return _ROMAN_TO_INT.get(m_rom.group(1))
+    m_ord_end = re.search(r'\s+([2-8])(?:nd|rd|th)$', core_head)
+    if m_ord_end:
+        return int(m_ord_end.group(1))
     return None
 
 
@@ -2707,6 +2734,8 @@ def _extract_season_number_from_title(norm_title):
         return None
     if m.group("roman"):
         return _ROMAN_TO_INT.get(m.group("roman").lower())
+    if m.group("ord_end"):
+        return int(m.group("ord_end")[0])
     num_str = m.group("ord") or m.group("snum") or m.group("sshort")
     try:
         n = int(num_str)
@@ -2942,15 +2971,20 @@ class AniListTitleMatcher(object):
             else:
                 store[key].update(seasons)
 
-        # Count how many distinct anime entries share each extracted colon prefix
+        # Count how many distinct anime entries share each extracted prefix per season bucket
+        # (so S1 + S2 of the SAME franchise do not block each other, while two distinct S1 shows stay blocked)
         prefix_entry_count = {}
+        prefix_season_count = {}
         for ent in structured_entries:
             ent_prefixes = set()
             for raw in ent["titles"]:
                 for pre in _extract_subtitle_prefixes(raw):
                     ent_prefixes.add(pre)
+            ent_s_buckets = ent["seasons"] if ent["seasons"] is not None else {1}
             for pre in ent_prefixes:
                 prefix_entry_count[pre] = prefix_entry_count.get(pre, 0) + 1
+                for sb in ent_s_buckets:
+                    prefix_season_count[(pre, sb)] = prefix_season_count.get((pre, sb), 0) + 1
 
         for ent in structured_entries:
             ent_seasons = ent["seasons"]
@@ -2992,6 +3026,10 @@ class AniListTitleMatcher(object):
                             _merge_seasons(self._latin_short, variant, eff_seasons)
                             if is_new:
                                 self._fuzzy_latin.append(variant)
+                            if self.romaji_equivalence and len(variant) >= 5:
+                                rc_s = _romaji_canonical(variant)
+                                if rc_s and len(rc_s) >= 5 and rc_s not in self._fuzzy_romaji_map:
+                                    self._fuzzy_romaji_map[rc_s] = variant
                         else:
                             is_new = variant not in self._latin_terms
                             _merge_seasons(self._latin_terms, variant, eff_seasons)
@@ -3017,7 +3055,8 @@ class AniListTitleMatcher(object):
                 for pre in _extract_subtitle_prefixes(raw):
                     if pre in self._blocklist_norm or pre in self._latin_terms:
                         continue
-                    if prefix_entry_count.get(pre, 0) > 1:
+                    _ent_sb = ent_seasons if ent_seasons is not None else {1}
+                    if any(prefix_season_count.get((pre, sb), 0) > 1 for sb in _ent_sb):
                         continue
                     _merge_seasons(self._prefix_exact, pre, ent_seasons)
                     if meta_tag:
@@ -3276,7 +3315,7 @@ class AniListTitleMatcher(object):
                 continue
             seg_prefix = seg + " "
             matched_variants = []
-            matched_entry_ids = set()
+            matched_by_season = {}
             for _padded, lvar, lseasons in self._latin_terms_list:
                 if len(lvar) >= len(seg) + 4 and lvar.startswith(seg_prefix):
                     if not self._season_compatible(torrent_season, lseasons):
@@ -3285,10 +3324,15 @@ class AniListTitleMatcher(object):
                     v_entries = self._variant_entries.get(lvar) or []
                     if v_entries:
                         for _es, _ep, _er, mtag in v_entries:
-                            matched_entry_ids.add(mtag)
+                            if not self._season_compatible(torrent_season, _es):
+                                continue
+                            for sb in (_es if _es is not None else {1}):
+                                matched_by_season.setdefault(sb, set()).add(mtag)
                     else:
-                        matched_entry_ids.add(lvar)
-            if matched_variants and len(matched_entry_ids) == 1:
+                        for sb in (lseasons if lseasons is not None else {1}):
+                            matched_by_season.setdefault(sb, set()).add(lvar)
+            # Safe iff every matched season bucket is uniquely owned by 1 entry (no two unrelated shows)
+            if matched_variants and matched_by_season and all(len(owners) == 1 for owners in matched_by_season.values()):
                 return 100.0, self._format_label(
                     matched_variants[0], "head-prefix", torrent_season=torrent_season, torrent_part=torrent_part
                 )

@@ -1,0 +1,60 @@
+name: '🧲 "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository" -- [qbittorrent-nyaasi-anilist] Live 1000-Page Nyaa.si x Entire AniList DB Audit'
+run-name: '🧲 "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository" -- [qbittorrent-nyaasi-anilist] Live 1000-Page Nyaa.si x Entire AniList DB Audit (${{ github.ref_name }} @ ${{ github.sha }})'
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_pages:
+        description: "Number of real Nyaa.si pages to crawl and test (default 1000)"
+        required: false
+        default: "1000"
+      why_executed:
+        description: "Why Executed description for SOP v1.44 step summary"
+        required: false
+        default: "Live Windows VM 1,000-page real Nyaa.si x Entire AniList Database detection audit (GUI untouched)"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-live-1000p-audit:
+    name: '🧲 "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository" -- [qbittorrent-nyaasi-anilist] Live 1000-Page Audit'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout qbittorrent-nyaasi-anilist
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Live 1,000-Page Nyaa.si x Entire AniList DB Audit
+        shell: pwsh
+        env:
+          NYAA_TARGET_PAGES: ${{ inputs.target_pages || '1000' }}
+          AUDIT_REPORT_PATH: ${{ github.workspace }}\live_1000p_anilist_full_audit.json
+        run: |
+          python apps/qbittorrent-nyaasi-anilist/scripts/audit_live_nyaa_1000p_anilist_full.py
+
+      - name: Upload Live 1,000-Page Audit Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live_1000p_anilist_full_audit
+          path: live_1000p_anilist_full_audit.json
+          retention-days: 14
+
+      - name: Write SOP v1.44 Step Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $why = "${{ inputs.why_executed }}"
+          if (-not $why) { $why = "Live Windows VM 1,000-page real Nyaa.si x Entire AniList Database detection audit (GUI untouched)" }
+          $summaryLines = @(
+            '<img src="https://raw.githubusercontent.com/twitter/twemoji/master/assets/svg/1f9f2.svg" alt="[🧲] ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository (qbittorrent-nyaasi-anilist)" width="22" height="22" /> **🧲 "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository" -- [qbittorrent-nyaasi-anilist] Live 1000-Page Nyaa.si x Entire AniList DB Audit**',
+            '',
+            "> **Why Executed:** $why (commit ``$($env:GITHUB_SHA)``)."
+          )
+          ($summaryLines -join "`n") | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
