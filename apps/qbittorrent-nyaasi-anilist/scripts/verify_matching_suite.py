@@ -853,7 +853,7 @@ def main():
     doc_rep = nyaasi.run_doctor()
     tst_rep = nyaasi.run_title_test("[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv")
     v40_tests["V40_D6_cli_doctor_and_title_test"] = {
-        "passed": bool(doc_rep.get("version") == "4.7.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
+        "passed": bool(doc_rep.get("version") == "4.8.0" and len(doc_rep.get("checks") or []) >= 5 and tst_rep.get("detected_episode") == 10 and tst_rep.get("release_group") == "SubsPlease"),
         "doctor_overall": doc_rep.get("overall"),
         "test_matched": tst_rep.get("matched"),
     }
@@ -897,15 +897,15 @@ def main():
             log_res = _authed("/api/logs?level=ALL&tail=50")
             tst_res = _authed("/api/test", {"title": "[SubsPlease] Hotel Inhumans S2 - 10 (1080p) [7B9C4C61].mkv"})
             gui_api_ok = bool(
-                "Nyaa.si AniList Control Center v4.7.0" in html_body
+                "Nyaa.si AniList Control Center v4.8.0" in html_body
                 and unauth_403
                 and len(cfg_res.get("schema") or []) >= 50
-                and doc_res.get("version") == "4.7.0"
+                and doc_res.get("version") == "4.8.0"
                 and "entries" in log_res
                 and tst_res.get("detected_episode") == 10
             )
             gui_api_info = {
-                "html_loaded": "Nyaa.si AniList Control Center v4.7.0" in html_body,
+                "html_loaded": "Nyaa.si AniList Control Center v4.8.0" in html_body,
                 "unauth_403_enforced": unauth_403,
                 "schema_fields": len(cfg_res.get("schema") or []),
                 "doctor_overall": doc_res.get("overall"),
@@ -1641,7 +1641,7 @@ def main():
     }
 
 
-    # --- v4.7.0 Tests: Total Centralized Byte-Level TRACE Logging, Uncrippled Nyaa.si Search & 1:1 qBT Status Parity ---
+    # --- v4.8.0 Tests: Total Centralized Byte-Level TRACE Logging, Uncrippled Nyaa.si Search & 1:1 qBT Status Parity ---
     import logging as _std_log
     _ext_lg = _std_log.getLogger("v460_external_module_probe")
     _ext_lg.info("[V460_EXT_MOD] routed through root bridge")
@@ -1701,7 +1701,7 @@ def main():
         "missing_tokens": _dm_missing,
     }
 
-    # --- v4.7.0 Tests: retrieve_url Standalone Fix, 15k-Torrent Server-Side Delta/Paging Perf, Sentinel-Safe Calendar Sort & Removable Chip ---
+    # --- v4.8.0 Tests: retrieve_url Standalone Fix, 15k-Torrent Server-Side Delta/Paging Perf, Sentinel-Safe Calendar Sort & Removable Chip ---
     _v470_ret_ok = callable(getattr(nyaasi, "retrieve_url", None))
     _v470_mock_html = '<tbody><tr class="default"><td></td><td><a href="/view/999001" title="[SubsPlease] Test Anime - 01 (1080p) [ABCDEF12].mkv">[SubsPlease] Test Anime - 01 (1080p) [ABCDEF12].mkv</a></td><td><a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"></a></td><td>1.4 GiB</td><td data-timestamp="1765700000">2025-12-14</td><td>120</td><td>10</td><td>500</td></tr></tbody>'
     _v470_sres = nyaasi.search_nyaa_detailed(query="erai-raws | subsplease 1080p", html_override=_v470_mock_html)
@@ -1790,6 +1790,184 @@ def main():
         "passed": len(_v470_html_missing) == 0,
         "missing_tokens": _v470_html_missing,
     }
+
+    # --- v4.8.0 Tests: Permanent Seasonal-Transition Hardening ---
+    # V480_T01: Comma-truncated & word-truncated seasonal LN titles (e.g. SubsPlease Odebu Akujo)
+    _v480_cache = {
+        "all_titles": [
+            "Odebu Akujo ni Tensei Shitara, Naze ka Last Boss Ouji-sama ni Shuuchaku Sareteimasu",
+            "The Final-Boss Prince is Somehow Obsessed with the Chubby Villainess Reincarnated Me",
+            "Majutsu wo Kiwamete Tabi ni Deta Tensei Elf Moteamashita Jumyou de Ikeru Densetsu to Naru",
+            "Kusuriya no Hitorigoto 3rd Season",
+            "The Apothecary Diaries Season 3",
+        ],
+        "anime": [
+            {
+                "id": 207782,
+                "status": "CURRENT",
+                "progress": 0,
+                "episodes": 12,
+                "romaji": "Odebu Akujo ni Tensei Shitara, Naze ka Last Boss Ouji-sama ni Shuuchaku Sareteimasu",
+                "english": "The Final-Boss Prince is Somehow Obsessed with the Chubby Villainess Reincarnated Me",
+            },
+            {
+                "id": 209001,
+                "status": "CURRENT",
+                "progress": 0,
+                "episodes": 12,
+                "romaji": "Majutsu wo Kiwamete Tabi ni Deta Tensei Elf Moteamashita Jumyou de Ikeru Densetsu to Naru",
+            },
+            {
+                "id": 195516,
+                "status": "COMPLETED",
+                "progress": 12,
+                "episodes": 12,
+                "romaji": "Kusuriya no Hitorigoto 3rd Season",
+                "english": "The Apothecary Diaries Season 3",
+            },
+        ]
+    }
+    _m480 = nyaasi.AniListTitleMatcher(_v480_cache)
+    _sc_comma, _lbl_comma = _m480.match_details("[SubsPlease] Odebu Akujo ni Tensei Shitara - 01 (1080p) [1E8C7780].mkv")
+    _sc_trunc, _lbl_trunc = _m480.match_details("[SubsPlease] Majutsu wo Kiwamete Tabi ni Deta Tensei Elf - 01 (1080p).mkv")
+    _sc_unrel, _lbl_unrel = _m480.match_details("[SubsPlease] Completely Unrelated Seasonal Anime - 01 (1080p).mkv")
+    _sc_wrong_s, _lbl_wrong_s = _m480.match_details("[SubsPlease] Odebu Akujo ni Tensei Shitara S02E01 (1080p).mkv")
+    v40_tests["V480_T01_comma_and_truncated_seasonal_title_matching"] = {
+        "passed": bool(
+            _sc_comma >= 100.0
+            and _sc_trunc >= 100.0
+            and _sc_unrel < 50.0
+            and _sc_wrong_s < 50.0
+        ),
+        "comma_score": _sc_comma,
+        "comma_label": _lbl_comma,
+        "trunc_score": _sc_trunc,
+        "trunc_label": _lbl_trunc,
+        "unrelated_score": _sc_unrel,
+        "wrong_season_score": _sc_wrong_s,
+    }
+
+    # V480_T02: SWR hard staleness ceiling forces sync refresh & _wait_for_swr_refresh joins thread
+    import tempfile, shutil
+    _td480 = tempfile.mkdtemp(prefix="nyaasi_v480_swr_")
+    _orig_find = nyaasi._find_data_file
+    _orig_fetch = nyaasi.fetch_anilist_anime_lists
+    _orig_swr_max = nyaasi.ANILIST_SWR_MAX_STALE_SEC
+    _orig_ttl = nyaasi.ANILIST_CACHE_TTL
+    _orig_swr = nyaasi.ANILIST_SWR_CACHE
+    try:
+        _auth_f = os.path.join(_td480, "auth.json")
+        _cache_f = os.path.join(_td480, "cache.json")
+        with open(_auth_f, "w", encoding="utf-8") as _af:
+            json.dump({"access_token": "tok_v480", "user_id": 1, "username": "u"}, _af)
+        with open(_cache_f, "w", encoding="utf-8") as _cf:
+            json.dump({
+                "fetched_at": time.time() - 427250,
+                "statuses": ["CURRENT", "COMPLETED"],
+                "anime_count": 1,
+                "all_titles": ["Old Show"],
+                "entries": [{"id": 1, "status": "CURRENT", "titles": ["Old Show"]}],
+            }, _cf)
+        def _mock_find(fn):
+            return _auth_f if "auth" in fn else _cache_f
+        def _mock_fetch_sync(*args, **kwargs):
+            return {
+                "fetched_at": time.time(),
+                "statuses": ["CURRENT", "COMPLETED"],
+                "anime_count": 2,
+                "title_count": 2,
+                "status_counts": {"CURRENT": 2, "COMPLETED": 0},
+                "all_titles": ["Old Show", "Brand New Winter 2027 Anime"],
+                "anime": [
+                    {"id": 1, "status": "CURRENT", "all_titles": ["Old Show"]},
+                    {"id": 2, "status": "CURRENT", "all_titles": ["Brand New Winter 2027 Anime"]},
+                ],
+            }
+        nyaasi._find_data_file = _mock_find
+        nyaasi.fetch_anilist_anime_lists = _mock_fetch_sync
+        nyaasi.ANILIST_CACHE_TTL = 300
+        nyaasi.ANILIST_SWR_CACHE = True
+        nyaasi.ANILIST_SWR_MAX_STALE_SEC = 3600
+        _res_sync = nyaasi._load_anilist_titles_for_search()
+        _sync_has_new = "Brand New Winter 2027 Anime" in (_res_sync.get("all_titles") or [])
+
+        with open(_cache_f, "w", encoding="utf-8") as _cf:
+            json.dump({
+                "fetched_at": time.time() - 600,
+                "statuses": ["CURRENT", "COMPLETED"],
+                "anime_count": 1,
+                "all_titles": ["Old Show"],
+                "entries": [{"id": 1, "status": "CURRENT", "titles": ["Old Show"]}],
+            }, _cf)
+        def _mock_fetch_bg(*args, **kwargs):
+            time.sleep(0.15)
+            return {
+                "fetched_at": time.time(),
+                "statuses": ["CURRENT", "COMPLETED"],
+                "anime_count": 2,
+                "all_titles": ["Old Show", "BG Refreshed Show"],
+                "entries": [
+                    {"id": 1, "status": "CURRENT", "titles": ["Old Show"]},
+                    {"id": 3, "status": "CURRENT", "titles": ["BG Refreshed Show"]},
+                ],
+            }
+        nyaasi.fetch_anilist_anime_lists = _mock_fetch_bg
+        _res_swr = nyaasi._load_anilist_titles_for_search()
+        nyaasi._wait_for_swr_refresh(timeout=5.0)
+        with open(_cache_f, "r", encoding="utf-8") as _cf:
+            _disk_after = json.load(_cf)
+        _bg_persisted = "BG Refreshed Show" in (_disk_after.get("all_titles") or [])
+        v40_tests["V480_T02_swr_hard_stale_sync_and_thread_join"] = {
+            "passed": bool(_sync_has_new and _bg_persisted),
+            "sync_has_new_seasonal_show": _sync_has_new,
+            "swr_bg_persisted_after_join": _bg_persisted,
+        }
+    finally:
+        nyaasi._find_data_file = _orig_find
+        nyaasi.fetch_anilist_anime_lists = _orig_fetch
+        nyaasi.ANILIST_SWR_MAX_STALE_SEC = _orig_swr_max
+        nyaasi.ANILIST_CACHE_TTL = _orig_ttl
+        nyaasi.ANILIST_SWR_CACHE = _orig_swr
+        shutil.rmtree(_td480, ignore_errors=True)
+
+    # V480_T03: Speculative look-ahead empty HTTP response must NOT abort search or lose Page 1 results
+    _orig_ret = nyaasi.retrieve_url
+    _orig_pp = nyaasi.prettyPrinter
+    _orig_as = nyaasi.AUTO_SELECT_BADGE
+    _emitted_480 = []
+    try:
+        _now_ts = int(time.time())
+        _p1_html = (
+            '<table><tbody><tr class="default">'
+            '<td><a href="/?c=1_2"></a></td>'
+            '<td><a href="/view/999001" title="[SubsPlease] Seasonal Show - 01 (1080p).mkv">[SubsPlease] Seasonal Show - 01 (1080p).mkv</a></td>'
+            '<td><a href="/download/999001.torrent"></a><a href="magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"></a></td>'
+            '<td>500.0 MiB</td>'
+            '<td data-timestamp="{ts}">2027-01-02 01:00</td>'
+            '<td>100</td><td>5</td><td>500</td>'
+            '</tr></tbody></table>'
+        ).format(ts=_now_ts)
+        def _mock_ret_480(u):
+            if "&p=1" in u:
+                return _p1_html
+            return ""
+        nyaasi.retrieve_url = _mock_ret_480
+        nyaasi.prettyPrinter = lambda item: _emitted_480.append(item)
+        nyaasi.AUTO_SELECT_BADGE = False
+        _eng480 = nyaasi.nyaasi()
+        _eng480.search("Seasonal%20Show")
+        _has_alarm = any("ALARM" in str(it.get("name", "")) or "OUTAGE" in str(it.get("name", "")) for it in _emitted_480)
+        _has_p1 = any("Seasonal Show - 01" in str(it.get("name", "")) for it in _emitted_480)
+        v40_tests["V480_T03_speculative_empty_page_no_false_abort"] = {
+            "passed": bool(_has_p1 and not _has_alarm),
+            "emitted_count": len(_emitted_480),
+            "has_page1_result": _has_p1,
+            "false_alarm_emitted": _has_alarm,
+        }
+    finally:
+        nyaasi.retrieve_url = _orig_ret
+        nyaasi.prettyPrinter = _orig_pp
+        nyaasi.AUTO_SELECT_BADGE = _orig_as
 
     all_v40_ok = all(v["passed"] for v in v40_tests.values())
     report["v40_all_domains_and_gui_tests"] = {"passed": all_v40_ok, "cases": v40_tests}
