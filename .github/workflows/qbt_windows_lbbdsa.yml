@@ -892,10 +892,11 @@ jobs:
             Write-Host "::error::Hard Compliance Gate FAILED: $($failures -join ' | ')"
             exit 1
           }
-          @"
-<img src="https://raw.githubusercontent.com/twitter/twemoji/master/assets/svg/1f9f2.svg" alt="[🧲] ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository (qbittorrent-nyaasi-anilist)" width="22" height="22" /> **🧲 "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository" -- [qbittorrent-nyaasi-anilist] Windows qBittorrent LBBDSA**
-
-> **Why Executed:** Automated live Windows VM LBBDSA verification (programmatic test suite + live qBittorrent side-by-side 1920x1080 visual & MP4 capture + release packaging) for `qbittorrent-nyaasi-anilist` commit `$($env:GITHUB_SHA)`.
-
-### Hard Compliance Gate: PASS (7-Zip OK, 0 annotations)
-"@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $summaryLines = @(
+            '<img src="https://raw.githubusercontent.com/twitter/twemoji/master/assets/svg/1f9f2.svg" alt="[🧲] ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository (qbittorrent-nyaasi-anilist)" width="22" height="22" /> **🧲 "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository" -- [qbittorrent-nyaasi-anilist] Windows qBittorrent LBBDSA**',
+            '',
+            "> **Why Executed:** Automated live Windows VM LBBDSA verification (programmatic test suite + live qBittorrent side-by-side 1920x1080 visual & MP4 capture + release packaging) for ``qbittorrent-nyaasi-anilist`` commit ``$($env:GITHUB_SHA)``.",
+            '',
+            '### Hard Compliance Gate: PASS (7-Zip OK, 0 annotations)'
+          )
+          ($summaryLines -join "`n") | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
