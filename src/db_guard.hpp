@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -39,6 +40,7 @@ struct SyncedFileRow {
     std::string drive_parent_id;
     std::string local_path;
     std::string updated_at;
+    std::string synced_from_pending_at;
 };
 
 struct PulledRemoteRow {
@@ -65,6 +67,7 @@ struct DbStats {
     std::int64_t chat_count = 0;
     std::int64_t pulled_remote = 0;
     std::int64_t snapshot_count = 0;
+    std::int64_t pending_files = 0;
 };
 
 struct HealResult {
@@ -76,6 +79,7 @@ struct HealResult {
     std::string detail;
 };
 
+bool is_pending_chat_name(const std::string& chat_name);
 std::string sha256_file_hex(const std::filesystem::path& path);
 std::pair<bool, std::string> check_sqlite_integrity(const std::filesystem::path& db_path);
 void ensure_state_schema(sqlite3* conn);
@@ -94,16 +98,22 @@ public:
     void upsert_synced_files_batch(const std::vector<SyncedFileRow>& rows);
     int prune_stale_rows(const std::set<std::string>& valid_keys);
     void upsert_pulled_remote(const PulledRemoteRow& row);
+    void upsert_pulled_remotes_batch(const std::vector<PulledRemoteRow>& rows);
     void upsert_contact_lid(const ContactLidRow& row);
+    void upsert_contacts_lid_batch(const std::vector<ContactLidRow>& rows);
     int update_chat_name_by_jid(const std::string& jid_or_bare, const std::string& new_chat_name);
     void set_meta(const std::string& key, const std::string& value);
     std::string get_meta(const std::string& key, const std::string& def = "") const;
 
     DbStats get_stats() const;
     std::vector<std::pair<std::string, int>> get_chat_counts() const;
+    std::vector<std::pair<std::string, int>> get_pending_bucket_counts() const;
     std::vector<SyncedFileRow> query_explorer_files(const std::string& chat_name = "",
                                                     const std::string& search_text = "") const;
+    std::vector<SyncedFileRow> query_pending_files(const std::string& bucket = "__ALL__",
+                                                   const std::string& search_text = "") const;
     std::vector<SyncedFileRow> query_pending_drive_files() const;
+    std::map<std::string, std::pair<std::string, std::string>> query_existing_chat_states() const;
     std::vector<std::pair<std::string, std::string>> query_pulled_remote_md5s() const;
     std::vector<ContactLidRow> query_contacts_lid(const std::string& filter = "") const;
 
@@ -112,9 +122,10 @@ public:
     int replay_txlog(sqlite3* conn);
 
 private:
-    sqlite3* open_connection() const;
+    sqlite3* open_connection(bool run_schema = false) const;
     void ensure_healthy_on_init();
     void append_tx(const std::string& op, const nlohmann::json& payload);
+    void append_tx_batch(const std::vector<std::pair<std::string, nlohmann::json>>& entries);
     void apply_upsert_synced_file(sqlite3* conn, const SyncedFileRow& row);
     void apply_upsert_pulled_remote(sqlite3* conn, const PulledRemoteRow& row);
     void apply_upsert_contact_lid(sqlite3* conn, const ContactLidRow& row);

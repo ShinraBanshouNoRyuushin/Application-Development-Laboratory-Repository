@@ -17,14 +17,20 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMoveEvent>
+#include <QPlainTextEdit>
+#include <QResizeEvent>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSplitter>
 #include <QUrl>
@@ -39,24 +45,35 @@ namespace {
 struct ColumnDef {
     const char* key;
     const char* label;
+    int default_width;
+    bool locked;
 };
 
-constexpr std::array<ColumnDef, 14> kExplorerColumns = {{
-    {"file_name", "File Name"},
-    {"chat_name", "Chat / Group"},
-    {"category", "Category"},
-    {"date_time", "Date & Time"},
-    {"month", "Month"},
-    {"size_bytes", "Size"},
-    {"direction", "Direction"},
-    {"sender_jid", "Sender JID"},
-    {"mime_type", "MIME Type"},
-    {"caption", "Caption"},
-    {"message_id", "Message ID"},
-    {"duration_sec", "Duration (s)"},
-    {"dimensions", "Dimensions"},
-    {"drive_file_id", "Drive File ID"},
+constexpr std::array<ColumnDef, 16> kExplorerColumns = {{
+    {"serial_number", "Serial number", 108, true},
+    {"file_name", "File Name", 240, false},
+    {"chat_name", "Chat / Group", 175, false},
+    {"category", "Category", 105, false},
+    {"date_time", "Date & Time", 160, false},
+    {"synced_from_pending_at", "Categorized At", 160, false},
+    {"month", "Month", 90, false},
+    {"size_bytes", "Size", 98, false},
+    {"direction", "Direction", 92, false},
+    {"sender_jid", "Sender JID", 175, false},
+    {"mime_type", "MIME Type", 130, false},
+    {"caption", "Caption", 210, false},
+    {"message_id", "Message ID", 170, false},
+    {"duration_sec", "Duration (s)", 95, false},
+    {"dimensions", "Dimensions", 105, false},
+    {"drive_file_id", "Drive File ID", 200, false},
 }};
+
+int find_column_index_by_key(const std::string& key) {
+    for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
+        if (key == kExplorerColumns[i].key) return static_cast<int>(i);
+    }
+    return -1;
+}
 
 class SortableTableItem : public QTableWidgetItem {
 public:
@@ -139,7 +156,7 @@ QGroupBox::title {
     left: 12px;
     padding: 0 6px;
 }
-QLineEdit, QSpinBox, QComboBox, QTextEdit {
+QLineEdit, QSpinBox, QComboBox, QTextEdit, QPlainTextEdit {
     background-color: #0b1222;
     color: #f8fafc;
     border: 1px solid #334155;
@@ -165,7 +182,7 @@ QComboBox QAbstractItemView {
     selection-background-color: #10b981;
     selection-color: #ffffff;
 }
-QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QTextEdit:focus {
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QTextEdit:focus, QPlainTextEdit:focus {
     border: 1px solid #10b981;
 }
 QPushButton {
@@ -340,6 +357,59 @@ void StatCard::set_value(const QString& value) {
     v_lbl_->setText(value);
 }
 
+CellDetailDialog::CellDetailDialog(const QString& column_name,
+                                   const QString& file_name,
+                                   const QString& full_value,
+                                   QWidget* parent)
+    : QDialog(parent) {
+    setWindowTitle(QString("Cell Detail — %1").arg(column_name));
+    setMinimumSize(520, 260);
+    resize(580, 300);
+    setModal(false);
+
+    auto* lay = new QVBoxLayout(this);
+    lay->setContentsMargins(16, 14, 16, 14);
+    lay->setSpacing(10);
+
+    auto* top_row = new QHBoxLayout();
+    auto* col_badge = new QLabel(column_name, this);
+    col_badge->setStyleSheet(
+        "background-color: #064e3b; color: #34d399; border: 1px solid #10b981; "
+        "border-radius: 12px; padding: 4px 12px; font-weight: 700;");
+    auto* meta_lbl = new QLabel(
+        file_name.isEmpty() ? QString("%1 chars").arg(full_value.size())
+                            : QString("File: %1  (%2 chars)").arg(file_name).arg(full_value.size()),
+        this);
+    meta_lbl->setStyleSheet("color: #94a3b8; font-size: 12px;");
+    meta_lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    top_row->addWidget(col_badge);
+    top_row->addWidget(meta_lbl, 1);
+    lay->addLayout(top_row);
+
+    auto* editor = new QPlainTextEdit(this);
+    editor->setReadOnly(true);
+    editor->setPlainText(full_value);
+    editor->setStyleSheet(
+        "QPlainTextEdit { background-color: #09101f; color: #f8fafc; border: 1px solid #334155; "
+        "border-radius: 8px; padding: 10px; font-size: 13px; }");
+    lay->addWidget(editor, 1);
+
+    auto* btn_row = new QHBoxLayout();
+    btn_row->addStretch(1);
+    auto* btn_copy = new QPushButton("Copy Full Value", this);
+    btn_copy->setObjectName("PrimaryBtn");
+    connect(btn_copy, &QPushButton::clicked, this, [full_value, btn_copy]() {
+        QApplication::clipboard()->setText(full_value);
+        btn_copy->setText("Copied!");
+        QTimer::singleShot(1400, btn_copy, [btn_copy]() { btn_copy->setText("Copy Full Value"); });
+    });
+    auto* btn_close = new QPushButton("Close", this);
+    connect(btn_close, &QPushButton::clicked, this, &QDialog::accept);
+    btn_row->addWidget(btn_copy);
+    btn_row->addWidget(btn_close);
+    lay->addLayout(btn_row);
+}
+
 DriveFolderPickerDialog::DriveFolderPickerDialog(const nlohmann::json& cfg, const QString& title, QWidget* parent)
     : QDialog(parent), cfg_(cfg), stack_({{"root", "My Drive"}}) {
     setWindowTitle(title);
@@ -422,6 +492,23 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
         emit log_emitted(QString::fromStdString(lvl), QString::fromStdString(msg));
     }, init_lvl);
 
+    ui_state_save_timer_ = new QTimer(this);
+    ui_state_save_timer_->setSingleShot(true);
+    ui_state_save_timer_->setInterval(400);
+    connect(ui_state_save_timer_, &QTimer::timeout, this, &MainWindow::save_ui_state_now);
+
+    cell_click_timer_ = new QTimer(this);
+    cell_click_timer_->setSingleShot(true);
+    cell_click_timer_->setInterval(220);
+    connect(cell_click_timer_, &QTimer::timeout, this, [this]() {
+        if (pending_click_table_ && pending_click_row_ >= 0 && pending_click_col_ >= 0) {
+            show_cell_detail_popup(pending_click_table_, pending_click_row_, pending_click_col_);
+        }
+        pending_click_table_ = nullptr;
+        pending_click_row_ = -1;
+        pending_click_col_ = -1;
+    });
+
     connect(this, &MainWindow::log_emitted, this, &MainWindow::append_log, Qt::QueuedConnection);
     connect(this, &MainWindow::sync_progress_emitted, this, [this](int done, int total, const QString& msg, double eta) {
         progress_bar_->setValue(static_cast<int>((static_cast<double>(done) / std::max(1, total)) * 100.0));
@@ -438,10 +525,11 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
         status_lbl_->setText(QString("Index complete — new: %1, unchanged: %2, errors: %3 (zero Drive duplication)").arg(copied).arg(skipped).arg(errors));
         logger_->success(status_lbl_->text().toStdString());
         refresh_dashboard_stats();
-        refresh_explorer();
+        refresh_all_explorers();
         refresh_contacts();
-        if (cfg_.value("cloud_auto_sync", false) && auto_sync_timer_ && auto_sync_timer_->isActive()) {
+        if (cfg_.value("cloud_auto_sync", false) && auto_sync_timer_) {
             const int mins = std::max(1, cfg_.value("cloud_sync_interval_minutes", 15));
+            auto_sync_timer_->start(mins * 60 * 1000);
             next_sync_at_ = QDateTime::currentDateTime().addSecs(mins * 60);
             update_sync_countdown();
         }
@@ -461,12 +549,14 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
         eta_label_->setText("ETA: --");
         status_lbl_->setText("Index failed: " + err);
         logger_->error(err.toStdString());
+        update_sync_countdown();
     }, Qt::QueuedConnection);
     connect(this, &MainWindow::refile_finished_emitted, this, [this](int moved) {
         worker_running_ = false;
         btn_refile_->setEnabled(true);
         logger_->success("Re-resolve complete: " + std::to_string(moved) + " pending database records enriched locally.");
-        refresh_explorer();
+        refresh_dashboard_stats();
+        refresh_all_explorers();
     }, Qt::QueuedConnection);
     connect(this, &MainWindow::refile_failed_emitted, this, [this](const QString& err) {
         worker_running_ = false;
@@ -487,23 +577,32 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
         auth_status_lbl_->setStyleSheet("color: #f87171; font-weight: 600;");
         QMessageBox::warning(this, "Google Drive Authorization Failed", err);
     }, Qt::QueuedConnection);
-    connect(this, &MainWindow::preview_ready_emitted, this, [this](const QString& p) {
-        status_lbl_->setText("Opened locally: " + p);
-        logger_->success("Opened locally: " + p.toStdString());
-        QDesktopServices::openUrl(QUrl::fromLocalFile(p));
+    connect(this, &MainWindow::preview_ready_emitted, this, [this](const QString& fid, const QString& p) {
+        {
+            std::lock_guard<std::mutex> lk(preview_mu_);
+            inflight_previews_.erase(fid.toStdString());
+        }
+        const QString native_p = QDir::toNativeSeparators(p);
+        status_lbl_->setText("Opened locally: " + native_p);
+        logger_->success("Opened locally: " + native_p.toStdString());
+        QDesktopServices::openUrl(QUrl::fromLocalFile(native_p));
     }, Qt::QueuedConnection);
-    connect(this, &MainWindow::preview_failed_emitted, this, [this](const QString& err) {
+    connect(this, &MainWindow::preview_failed_emitted, this, [this](const QString& fid, const QString& err) {
+        {
+            std::lock_guard<std::mutex> lk(preview_mu_);
+            inflight_previews_.erase(fid.toStdString());
+        }
         status_lbl_->setText("Local open failed: " + err);
         logger_->error("Local open failed: " + err.toStdString());
         QMessageBox::warning(this, "Local Open Failed", err);
     }, Qt::QueuedConnection);
 
     setWindowTitle(QString("%1 v%2").arg(kAppName, kAppVersion));
-    resize(1180, 760);
     app_icon_ = QIcon(":/icons/app_icon.ico");
     if (!app_icon_.isNull()) setWindowIcon(app_icon_);
 
     build_ui();
+    restore_window_geometry();
     setup_tray();
 
     auto_sync_timer_ = new QTimer(this);
@@ -514,9 +613,10 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
     apply_auto_sync_schedule(true);
 
     refresh_dashboard_stats();
-    refresh_explorer();
+    refresh_all_explorers();
     refresh_contacts();
     update_cloud_badge();
+    ui_initialized_ = true;
     logger_->info("Session log file: " + session_log_path_.string());
 }
 
@@ -528,7 +628,87 @@ void MainWindow::close_logger() {
     if (logger_) logger_->close();
 }
 
+void MainWindow::restore_window_geometry() {
+    const int saved_w = std::clamp(cfg_.value("window_width", 1240), 820, 3840);
+    const int saved_h = std::clamp(cfg_.value("window_height", 780), 560, 2160);
+    resize(saved_w, saved_h);
+
+    const int saved_x = cfg_.value("window_x", -1);
+    const int saved_y = cfg_.value("window_y", -1);
+    if (saved_x >= 0 && saved_y >= 0) {
+        const QRect candidate(saved_x, saved_y, saved_w, saved_h);
+        bool on_screen = false;
+        for (QScreen* scr : QGuiApplication::screens()) {
+            if (scr && scr->availableGeometry().intersects(candidate.adjusted(40, 40, -40, -40))) {
+                on_screen = true;
+                break;
+            }
+        }
+        if (on_screen) move(saved_x, saved_y);
+    }
+
+    if (cfg_.value("window_maximized", false) && !self_test_mode_) {
+        setWindowState(windowState() | Qt::WindowMaximized);
+    }
+
+    auto restore_splitter = [&](QSplitter* sp, const char* key) {
+        if (!sp || !cfg_.contains(key) || !cfg_[key].is_array() || cfg_[key].size() != 2) return;
+        const int s0 = std::max(180, cfg_[key][0].get<int>());
+        const int s1 = std::max(360, cfg_[key][1].get<int>());
+        sp->setSizes({s0, s1});
+    };
+    restore_splitter(explorer_view_.splitter, "explorer_splitter_sizes");
+    restore_splitter(pending_view_.splitter, "pending_splitter_sizes");
+}
+
+void MainWindow::schedule_ui_state_save() {
+    if (!ui_initialized_) return;
+    if (ui_state_save_timer_) ui_state_save_timer_->start();
+}
+
+void MainWindow::save_ui_state_now() {
+    if (!isMinimized()) {
+        const bool maxd = isMaximized();
+        cfg_["window_maximized"] = maxd;
+        if (!maxd) {
+            const QRect g = geometry();
+            if (g.width() >= 640 && g.height() >= 480) {
+                cfg_["window_width"] = g.width();
+                cfg_["window_height"] = g.height();
+                cfg_["window_x"] = g.x();
+                cfg_["window_y"] = g.y();
+            }
+        }
+    }
+    if (explorer_view_.splitter) {
+        const auto sz = explorer_view_.splitter->sizes();
+        if (sz.size() == 2 && sz[0] > 0 && sz[1] > 0) {
+            cfg_["explorer_splitter_sizes"] = nlohmann::json::array({sz[0], sz[1]});
+        }
+    }
+    if (pending_view_.splitter) {
+        const auto sz = pending_view_.splitter->sizes();
+        if (sz.size() == 2 && sz[0] > 0 && sz[1] > 0) {
+            cfg_["pending_splitter_sizes"] = nlohmann::json::array({sz[0], sz[1]});
+        }
+    }
+    save_view_layout(explorer_view_, false);
+    save_view_layout(pending_view_, false);
+    if (!self_test_mode_) save_config(cfg_);
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    schedule_ui_state_save();
+}
+
+void MainWindow::moveEvent(QMoveEvent* event) {
+    QMainWindow::moveEvent(event);
+    schedule_ui_state_save();
+}
+
 void MainWindow::closeEvent(QCloseEvent* event) {
+    save_ui_state_now();
     if (!really_quit_ && !self_test_mode_ && cfg_.value("close_to_tray", true) && tray_ && tray_->isVisible()) {
         event->ignore();
         hide();
@@ -554,12 +734,17 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 void MainWindow::restore_from_tray() {
     show();
     setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
-    showNormal();
+    if (cfg_.value("window_maximized", false)) {
+        showMaximized();
+    } else {
+        showNormal();
+    }
     raise();
     activateWindow();
 }
 
 void MainWindow::quit_application() {
+    save_ui_state_now();
     really_quit_ = true;
     stop_flag_ = true;
     if (auto_sync_timer_) auto_sync_timer_->stop();
@@ -645,13 +830,13 @@ void MainWindow::setup_tray() {
     tray_auto_sync_act_->setChecked(cfg_.value("cloud_auto_sync", false));
     connect(tray_auto_sync_act_, &QAction::toggled, this, [this](bool checked) {
         if (chk_auto_sync_) chk_auto_sync_->setChecked(checked);
-        save_settings_from_ui(true);
+        save_settings_from_ui(true, true);
         if (logger_) logger_->info(checked ? "Enabled Background Auto-Sync from system tray."
                                            : "Paused Background Auto-Sync from system tray.");
     });
     menu->addAction("Sync && Tray Settings...", this, [this]() {
         restore_from_tray();
-        if (tabs_) tabs_->setCurrentIndex(3);
+        if (tabs_ && settings_tab_) tabs_->setCurrentWidget(settings_tab_);
     });
     menu->addSeparator();
     menu->addAction("Quit WhatsApp Vault Studio", this, &MainWindow::quit_application);
@@ -686,7 +871,7 @@ void MainWindow::build_ui() {
     sync_badge_->setCursor(Qt::PointingHandCursor);
     sync_badge_->setToolTip("Click to configure Background Auto-Sync & System Tray settings");
     connect(sync_badge_, &QPushButton::clicked, this, [this]() {
-        if (tabs_) tabs_->setCurrentIndex(3);
+        if (tabs_ && settings_tab_) tabs_->setCurrentWidget(settings_tab_);
     });
     hdr->addWidget(sync_badge_);
     cloud_badge_ = new QLabel("Google Drive: Not Connected", this);
@@ -694,11 +879,31 @@ void MainWindow::build_ui() {
     hdr->addWidget(cloud_badge_);
     main_lay->addLayout(hdr);
 
+    explorer_view_.cfg_prefix = "";
+    explorer_view_.pending_only = false;
+    pending_view_.cfg_prefix = "pending_";
+    pending_view_.pending_only = true;
+
     tabs_ = new QTabWidget(this);
-    tabs_->addTab(build_dashboard_tab(), "Dashboard && Index");
-    tabs_->addTab(build_explorer_tab(), "Vault Explorer");
-    tabs_->addTab(build_contacts_tab(), "Contacts && LID Mapper");
-    tabs_->addTab(build_settings_tab(), "Settings && Google Drive");
+    dashboard_tab_ = build_dashboard_tab();
+    explorer_tab_ = build_explorer_view(
+        explorer_view_,
+        "Filter chats or groups...",
+        "Global search across ALL chats (filename, category, date, caption, categorized timestamp)...",
+        "Tip: Single-click a cell to inspect full text. Drag headers to reorder ('Serial number' stays locked). Click a header to sort. Right-click a header to show/hide columns. Double-click a file to open locally.");
+    pending_tab_ = build_explorer_view(
+        pending_view_,
+        "Filter awaiting buckets...",
+        "Search awaiting backup items (filename, bucket, category, date, caption)...",
+        "Tip: Shows items waiting for the next msgstore backup, orphaned media, or provisional [Live-Notif] matches — 100% accessible like Vault Explorer. Double-click to open locally or right-click to Assign to Chat.");
+    contacts_tab_ = build_contacts_tab();
+    settings_tab_ = build_settings_tab();
+
+    tabs_->addTab(dashboard_tab_, "Dashboard && Index");
+    tabs_->addTab(explorer_tab_, "Vault Explorer");
+    tabs_->addTab(pending_tab_, "Awaiting Backup (0)");
+    tabs_->addTab(contacts_tab_, "Contacts && LID Mapper");
+    tabs_->addTab(settings_tab_, "Settings && Google Drive");
     main_lay->addWidget(tabs_, 1);
 }
 
@@ -710,10 +915,12 @@ QWidget* MainWindow::build_dashboard_tab() {
     auto* cards = new QHBoxLayout();
     card_files_ = new StatCard("Indexed Cloud Files", "0", "#10b981", w);
     card_chats_ = new StatCard("Chats & Groups", "0", "#38bdf8", w);
+    card_pending_ = new StatCard("Awaiting Backup", "0", "#f59e0b", w);
     card_size_ = new StatCard("Total Vault Size", "0 B", "#a78bfa", w);
     card_db_ = new StatCard("Protected Local DB", "Healthy", "#34d399", w);
     cards->addWidget(card_files_);
     cards->addWidget(card_chats_);
+    cards->addWidget(card_pending_);
     cards->addWidget(card_size_);
     cards->addWidget(card_db_);
     lay->addLayout(cards);
@@ -736,7 +943,7 @@ QWidget* MainWindow::build_dashboard_tab() {
         const auto d = session_log_path_.parent_path();
         std::error_code ec;
         std::filesystem::create_directories(d, ec);
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(d.string())));
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QDir::toNativeSeparators(QString::fromStdString(d.string()))));
     });
     btn_row->addWidget(btn_sync_);
     btn_row->addWidget(btn_refile_);
@@ -767,72 +974,122 @@ QWidget* MainWindow::build_dashboard_tab() {
     return w;
 }
 
-QWidget* MainWindow::build_explorer_tab() {
+QWidget* MainWindow::build_explorer_view(ExplorerView& view,
+                                         const QString& filter_placeholder,
+                                         const QString& search_placeholder,
+                                         const QString& tip_text) {
     auto* w = new QWidget(this);
+    view.container = w;
     auto* lay = new QVBoxLayout(w);
     lay->setSpacing(8);
 
     auto* top = new QHBoxLayout();
-    chat_filter_ = new QLineEdit(w);
-    chat_filter_->setPlaceholderText("Filter chats or groups...");
-    connect(chat_filter_, &QLineEdit::textChanged, this, &MainWindow::filter_chat_list);
+    view.chat_filter = new QLineEdit(w);
+    view.chat_filter->setPlaceholderText(filter_placeholder);
+    connect(view.chat_filter, &QLineEdit::textChanged, this, [this, &view]() { filter_view_bucket_list(view); });
 
-    global_search_ = new QLineEdit(w);
-    global_search_->setPlaceholderText("Global search across ALL chats (filename, category, date, caption)...");
-    connect(global_search_, &QLineEdit::textChanged, this, &MainWindow::populate_explorer_table);
+    view.global_search = new QLineEdit(w);
+    view.global_search->setPlaceholderText(search_placeholder);
+    connect(view.global_search, &QLineEdit::textChanged, this, [this, &view]() { populate_view_table(view); });
 
     auto* btn_csv = new QPushButton("Export CSV", w);
-    connect(btn_csv, &QPushButton::clicked, this, &MainWindow::export_csv);
+    connect(btn_csv, &QPushButton::clicked, this, [this, &view]() { export_view_csv(view); });
     auto* btn_ref = new QPushButton("Refresh", w);
-    connect(btn_ref, &QPushButton::clicked, this, &MainWindow::refresh_explorer);
+    connect(btn_ref, &QPushButton::clicked, this, [this]() {
+        refresh_dashboard_stats();
+        refresh_all_explorers();
+    });
 
-    top->addWidget(chat_filter_, 2);
-    top->addWidget(global_search_, 4);
+    top->addWidget(view.chat_filter, 2);
+    top->addWidget(view.global_search, 4);
     top->addWidget(btn_csv);
     top->addWidget(btn_ref);
     lay->addLayout(top);
 
-    auto* splitter = new QSplitter(Qt::Horizontal, w);
-    chat_list_ = new QListWidget(splitter);
-    chat_list_->setMinimumWidth(240);
-    connect(chat_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem*, QListWidgetItem*) { populate_explorer_table(); });
+    view.splitter = new QSplitter(Qt::Horizontal, w);
+    connect(view.splitter, &QSplitter::splitterMoved, this, [this](int, int) { schedule_ui_state_save(); });
 
-    file_table_ = new QTableWidget(0, static_cast<int>(kExplorerColumns.size()), splitter);
-    QStringList hdrs;
-    for (const auto& c : kExplorerColumns) hdrs << QString::fromUtf8(c.label);
-    file_table_->setHorizontalHeaderLabels(hdrs);
-    file_table_->setAlternatingRowColors(true);
-    file_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    file_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    file_table_->setSortingEnabled(true);
-    file_table_->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(file_table_, &QWidget::customContextMenuRequested, this, &MainWindow::explorer_row_menu);
-    connect(file_table_, &QTableWidget::cellDoubleClicked, this, &MainWindow::open_explorer_row_default);
-
-    auto* hdr = file_table_->horizontalHeader();
-    hdr->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(hdr, &QWidget::customContextMenuRequested, this, &MainWindow::explorer_header_menu);
-    hdr->setSectionResizeMode(QHeaderView::Interactive);
-    hdr->setSectionsMovable(true);
-    hdr->setFirstSectionMovable(true);
-    hdr->setStretchLastSection(true);
-    file_table_->setColumnWidth(0, 250);
-    file_table_->setColumnWidth(1, 170);
-    file_table_->setColumnWidth(2, 105);
-    file_table_->setColumnWidth(3, 170);
-    file_table_->setColumnWidth(5, 100);
-    apply_visible_columns();
-    apply_column_order();
-    connect(hdr, &QHeaderView::sectionMoved, this, [this](int, int, int) {
-        save_column_order();
+    view.chat_list = new QListWidget(view.splitter);
+    view.chat_list->setMinimumWidth(220);
+    connect(view.chat_list, &QListWidget::currentItemChanged, this, [this, &view](QListWidgetItem*, QListWidgetItem*) {
+        populate_view_table(view);
     });
 
-    splitter->setStretchFactor(0, 1);
-    splitter->setStretchFactor(1, 3);
-    lay->addWidget(splitter, 1);
+    view.table = new QTableWidget(0, static_cast<int>(kExplorerColumns.size()), view.splitter);
+    QStringList hdrs;
+    for (const auto& c : kExplorerColumns) hdrs << QString::fromUtf8(c.label);
+    view.table->setHorizontalHeaderLabels(hdrs);
+    view.table->verticalHeader()->setVisible(false);
+    view.table->setAlternatingRowColors(true);
+    view.table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    view.table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    view.table->setSortingEnabled(true);
+    view.table->setContextMenuPolicy(Qt::CustomContextMenu);
 
-    auto* tip = new QLabel("Tip: Drag column headers to reorder columns. Click a header to sort. Right-click a header to show/hide columns. Double-click a file to fetch from Drive & open locally.", w);
+    connect(view.table, &QWidget::customContextMenuRequested, this, [this, &view](const QPoint& pos) {
+        view_row_menu(view, pos);
+    });
+    connect(view.table, &QTableWidget::cellClicked, this, [this, &view](int r, int c) {
+        handle_cell_single_click(view, r, c);
+    });
+    connect(view.table, &QTableWidget::cellDoubleClicked, this, [this, &view](int r, int c) {
+        if (cell_click_timer_) cell_click_timer_->stop();
+        pending_click_table_ = nullptr;
+        open_view_row_default(view, r, c);
+    });
+
+    auto* hdr = view.table->horizontalHeader();
+    hdr->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(hdr, &QWidget::customContextMenuRequested, this, [this, &view](const QPoint& pos) {
+        view_header_menu(view, pos);
+    });
+    hdr->setSectionResizeMode(QHeaderView::Interactive);
+    hdr->setSectionsMovable(true);
+    hdr->setFirstSectionMovable(false); // Keep logical column 0 ("Serial number") permanently locked!
+    hdr->setStretchLastSection(true);
+    hdr->setSortIndicatorShown(true);
+
+    apply_view_layout(view);
+
+    connect(hdr, &QHeaderView::sectionMoved, this, [this, &view](int logical, int, int new_visual) {
+        if (view.restoring_layout) return;
+        auto* h = view.table->horizontalHeader();
+        if (logical == 0 && new_visual != 0) {
+            view.restoring_layout = true;
+            h->moveSection(new_visual, 0);
+            view.restoring_layout = false;
+            return;
+        }
+        // Ensure Serial number remains strictly at visual index 0 even if another column was dragged before it
+        if (h->visualIndex(0) != 0) {
+            view.restoring_layout = true;
+            h->moveSection(h->visualIndex(0), 0);
+            view.restoring_layout = false;
+        }
+        save_view_layout(view, true);
+    });
+    connect(hdr, &QHeaderView::sectionResized, this, [this, &view](int, int, int) {
+        if (view.restoring_layout) return;
+        schedule_ui_state_save();
+    });
+    connect(hdr, &QHeaderView::sortIndicatorChanged, this, [this, &view](int logical, Qt::SortOrder) {
+        if (view.restoring_layout) return;
+        if (logical == 0) {
+            // Serial number is always sequential 1..N; keep display cleanly numbered
+            renumber_serial_column(view.table);
+            return;
+        }
+        renumber_serial_column(view.table);
+        save_view_layout(view, true);
+    });
+
+    view.splitter->setStretchFactor(0, 1);
+    view.splitter->setStretchFactor(1, 3);
+    lay->addWidget(view.splitter, 1);
+
+    auto* tip = new QLabel(tip_text, w);
     tip->setStyleSheet("color: #64748b; font-size: 12px;");
+    tip->setWordWrap(true);
     lay->addWidget(tip);
     return w;
 }
@@ -914,7 +1171,7 @@ QWidget* MainWindow::build_settings_tab() {
     fl_o->addLayout(act_row, 2, 0, 1, 4);
     lay->addWidget(g_oauth);
 
-    // 2. Drive Master Source Folder (100% Read-Only — ZERO Vault Folder on Google Drive)
+    // 2. Drive Master Source Folder
     auto* g_folders = new QGroupBox("Google Drive Master Source Folder (100% Read-Only — No Vault Folder on Drive)", container);
     auto* fl_f = new QGridLayout(g_folders);
     ed_src_folder_ = new QLineEdit(QString::fromStdString(cfg_.value("gdrive_source_folder_id", "")), g_folders);
@@ -970,7 +1227,7 @@ QWidget* MainWindow::build_settings_tab() {
     chk_tray_notify_->setChecked(cfg_.value("tray_notifications", true));
     chk_auto_sync_ = new QCheckBox("Enable Periodic Background Auto-Sync Timer", g_tray);
     chk_auto_sync_->setChecked(cfg_.value("cloud_auto_sync", false));
-    connect(chk_auto_sync_, &QCheckBox::toggled, this, [this](bool) { save_settings_from_ui(true); });
+    connect(chk_auto_sync_, &QCheckBox::toggled, this, [this](bool) { save_settings_from_ui(true, true); });
 
     gl_t->addWidget(chk_close_to_tray_, 0, 0);
     gl_t->addWidget(chk_start_minimized_, 0, 1);
@@ -983,7 +1240,7 @@ QWidget* MainWindow::build_settings_tab() {
     sp_interval_->setRange(1, 1440);
     sp_interval_->setValue(cfg_.value("cloud_sync_interval_minutes", 15));
     sp_interval_->setMinimumHeight(32);
-    connect(sp_interval_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { save_settings_from_ui(true); });
+    connect(sp_interval_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { save_settings_from_ui(true, true); });
 
     settings_sync_status_lbl_ = new QLabel("Background Auto-Sync is disabled.", g_tray);
     settings_sync_status_lbl_->setStyleSheet("color: #94a3b8; font-weight: 600;");
@@ -1067,7 +1324,7 @@ QWidget* MainWindow::build_settings_tab() {
     save_row->addStretch(1);
     auto* btn_save = new QPushButton("Save Settings", container);
     btn_save->setObjectName("PrimaryBtn");
-    connect(btn_save, &QPushButton::clicked, this, [this]() { save_settings_from_ui(false); });
+    connect(btn_save, &QPushButton::clicked, this, [this]() { save_settings_from_ui(false, true); });
     save_row->addWidget(btn_save);
     lay->addLayout(save_row);
     lay->addStretch(1);
@@ -1124,159 +1381,322 @@ void MainWindow::refresh_dashboard_stats() {
     const auto st = db.get_stats();
     card_files_->set_value(QString::number(st.synced_files));
     card_chats_->set_value(QString::number(st.chat_count));
+    if (card_pending_) card_pending_->set_value(QString::number(st.pending_files));
     card_size_->set_value(format_bytes_q(st.total_bytes));
     card_db_->set_value(QString("Healthy (%1 snaps)").arg(st.snapshot_count));
+    if (tabs_ && pending_tab_) {
+        const int idx = tabs_->indexOf(pending_tab_);
+        if (idx >= 0) {
+            tabs_->setTabText(idx, QString("Awaiting Backup (%1)").arg(st.pending_files));
+        }
+    }
 }
 
-void MainWindow::apply_visible_columns() {
+void MainWindow::apply_view_layout(ExplorerView& view) {
+    if (!view.table) return;
+    view.restoring_layout = true;
+    auto* hdr = view.table->horizontalHeader();
+    hdr->blockSignals(true);
+
+    const std::string vis_key = view.cfg_prefix + "visible_columns";
+    const std::string ord_key = view.cfg_prefix + "column_order";
+    const std::string wid_key = view.cfg_prefix + "column_widths";
+    const std::string sort_col_key = view.cfg_prefix + "sort_column";
+    const std::string sort_ord_key = view.cfg_prefix + "sort_order";
+
+    // 1. Visible columns (Serial number is always visible & locked)
     std::set<std::string> vis;
-    if (cfg_.contains("visible_columns") && cfg_["visible_columns"].is_array()) {
-        for (const auto& v : cfg_["visible_columns"]) {
+    if (cfg_.contains(vis_key) && cfg_[vis_key].is_array()) {
+        for (const auto& v : cfg_[vis_key]) {
             if (v.is_string()) vis.insert(v.get<std::string>());
         }
     }
     if (vis.empty()) {
-        for (int i = 0; i < 6; ++i) vis.insert(kExplorerColumns[static_cast<size_t>(i)].key);
+        vis = {"file_name", "chat_name", "category", "date_time", "size_bytes", "direction"};
+        if (!view.pending_only) vis.insert("synced_from_pending_at");
     }
-    for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
-        file_table_->setColumnHidden(static_cast<int>(i), !vis.contains(kExplorerColumns[i].key));
-    }
-}
+    vis.insert("serial_number");
 
-void MainWindow::apply_column_order() {
-    if (!cfg_.contains("column_order") || !cfg_["column_order"].is_array()) return;
-    auto* hdr = file_table_->horizontalHeader();
-    hdr->blockSignals(true);
-    int target_visual = 0;
-    for (const auto& v : cfg_["column_order"]) {
-        if (!v.is_string()) continue;
-        const std::string key = v.get<std::string>();
-        for (size_t logical = 0; logical < kExplorerColumns.size(); ++logical) {
-            if (key == kExplorerColumns[logical].key) {
-                const int cur_visual = hdr->visualIndex(static_cast<int>(logical));
-                if (cur_visual >= 0 && cur_visual != target_visual) {
-                    hdr->moveSection(cur_visual, target_visual);
-                }
-                ++target_visual;
-                break;
+    for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
+        const bool show = kExplorerColumns[i].locked || vis.contains(kExplorerColumns[i].key);
+        view.table->setColumnHidden(static_cast<int>(i), !show);
+    }
+
+    // 2. Column order (keep logical 0 "Serial number" locked at visual 0)
+    if (hdr->visualIndex(0) != 0) hdr->moveSection(hdr->visualIndex(0), 0);
+    if (cfg_.contains(ord_key) && cfg_[ord_key].is_array()) {
+        int target_visual = 1;
+        std::set<int> placed = {0};
+        for (const auto& v : cfg_[ord_key]) {
+            if (!v.is_string()) continue;
+            const int logical = find_column_index_by_key(v.get<std::string>());
+            if (logical <= 0 || placed.contains(logical)) continue;
+            const int cur_visual = hdr->visualIndex(logical);
+            if (cur_visual >= 0 && cur_visual != target_visual) {
+                hdr->moveSection(cur_visual, target_visual);
             }
+            placed.insert(logical);
+            ++target_visual;
         }
     }
+
+    // 3. Column widths
+    const nlohmann::json* widths = (cfg_.contains(wid_key) && cfg_[wid_key].is_object()) ? &cfg_[wid_key] : nullptr;
+    for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
+        int w = kExplorerColumns[i].default_width;
+        if (widths && widths->contains(kExplorerColumns[i].key) && (*widths)[kExplorerColumns[i].key].is_number_integer()) {
+            w = std::clamp((*widths)[kExplorerColumns[i].key].get<int>(), 48, 900);
+        }
+        view.table->setColumnWidth(static_cast<int>(i), w);
+    }
+
+    // 4. Sort indicator
+    int sort_col = find_column_index_by_key(cfg_.value(sort_col_key, "date_time"));
+    if (sort_col <= 0) sort_col = find_column_index_by_key("date_time");
+    const Qt::SortOrder sort_ord =
+        (cfg_.value(sort_ord_key, "desc") == "asc") ? Qt::AscendingOrder : Qt::DescendingOrder;
+    hdr->setSortIndicator(sort_col, sort_ord);
+
     hdr->blockSignals(false);
+    view.restoring_layout = false;
 }
 
-void MainWindow::save_column_order() {
-    auto* hdr = file_table_->horizontalHeader();
-    nlohmann::json arr = nlohmann::json::array();
+void MainWindow::save_view_layout(ExplorerView& view, bool write_disk) {
+    if (!view.table) return;
+    auto* hdr = view.table->horizontalHeader();
+
+    const std::string vis_key = view.cfg_prefix + "visible_columns";
+    const std::string ord_key = view.cfg_prefix + "column_order";
+    const std::string wid_key = view.cfg_prefix + "column_widths";
+    const std::string sort_col_key = view.cfg_prefix + "sort_column";
+    const std::string sort_ord_key = view.cfg_prefix + "sort_order";
+
+    nlohmann::json vis_arr = nlohmann::json::array();
+    nlohmann::json wid_obj = nlohmann::json::object();
+    for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
+        if (!view.table->isColumnHidden(static_cast<int>(i))) {
+            vis_arr.push_back(kExplorerColumns[i].key);
+            const int cw = view.table->columnWidth(static_cast<int>(i));
+            if (cw >= 40) wid_obj[kExplorerColumns[i].key] = cw;
+        }
+    }
+    // Preserve previously saved widths for currently hidden columns
+    if (cfg_.contains(wid_key) && cfg_[wid_key].is_object()) {
+        for (const auto& [k, v] : cfg_[wid_key].items()) {
+            if (!wid_obj.contains(k)) wid_obj[k] = v;
+        }
+    }
+
+    nlohmann::json ord_arr = nlohmann::json::array();
     for (int v = 0; v < static_cast<int>(kExplorerColumns.size()); ++v) {
         const int logical = hdr->logicalIndex(v);
         if (logical >= 0 && logical < static_cast<int>(kExplorerColumns.size())) {
-            arr.push_back(kExplorerColumns[static_cast<size_t>(logical)].key);
+            ord_arr.push_back(kExplorerColumns[static_cast<size_t>(logical)].key);
         }
     }
-    cfg_["column_order"] = arr;
-    if (!self_test_mode_) save_config(cfg_);
-    if (logger_) logger_->trace("Saved dragged Vault Explorer column order.");
+
+    int sort_sec = hdr->sortIndicatorSection();
+    if (sort_sec <= 0 || sort_sec >= static_cast<int>(kExplorerColumns.size())) {
+        sort_sec = find_column_index_by_key("date_time");
+    }
+    const std::string sort_dir = (hdr->sortIndicatorOrder() == Qt::AscendingOrder) ? "asc" : "desc";
+
+    cfg_[vis_key] = vis_arr;
+    cfg_[ord_key] = ord_arr;
+    cfg_[wid_key] = wid_obj;
+    cfg_[sort_col_key] = kExplorerColumns[static_cast<size_t>(sort_sec)].key;
+    cfg_[sort_ord_key] = sort_dir;
+
+    if (write_disk && !self_test_mode_) save_config(cfg_);
 }
 
-void MainWindow::explorer_header_menu(const QPoint& pos) {
+void MainWindow::renumber_serial_column(QTableWidget* table) {
+    if (!table) return;
+    const bool was_sorting = table->isSortingEnabled();
+    table->setSortingEnabled(false);
+    for (int r = 0; r < table->rowCount(); ++r) {
+        if (auto* it = table->item(r, 0)) {
+            it->setText(QString::number(r + 1));
+        }
+    }
+    table->setSortingEnabled(was_sorting);
+}
+
+void MainWindow::view_header_menu(ExplorerView& view, const QPoint& pos) {
     QMenu menu(this);
     for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
-        QAction* act = menu.addAction(QString::fromUtf8(kExplorerColumns[i].label));
+        const auto& col = kExplorerColumns[i];
+        QAction* act = menu.addAction(
+            col.locked ? QString("%1 (Locked)").arg(QString::fromUtf8(col.label))
+                       : QString::fromUtf8(col.label));
         act->setCheckable(true);
-        act->setChecked(!file_table_->isColumnHidden(static_cast<int>(i)));
-        connect(act, &QAction::toggled, this, [this, idx = static_cast<int>(i)](bool checked) {
-            file_table_->setColumnHidden(idx, !checked);
-            nlohmann::json arr = nlohmann::json::array();
-            for (size_t c = 0; c < kExplorerColumns.size(); ++c) {
-                if (!file_table_->isColumnHidden(static_cast<int>(c))) arr.push_back(kExplorerColumns[c].key);
-            }
-            cfg_["visible_columns"] = arr;
-            if (!self_test_mode_) save_config(cfg_);
-        });
+        act->setChecked(col.locked ? true : !view.table->isColumnHidden(static_cast<int>(i)));
+        if (col.locked) {
+            act->setEnabled(false);
+        } else {
+            connect(act, &QAction::toggled, this, [this, &view, idx = static_cast<int>(i)](bool checked) {
+                view.table->setColumnHidden(idx, !checked);
+                save_view_layout(view, true);
+            });
+        }
     }
     menu.addSeparator();
-    QAction* a_reset = menu.addAction("Reset Column Order");
-    connect(a_reset, &QAction::triggered, this, [this]() {
-        auto* hdr = file_table_->horizontalHeader();
+    QAction* a_reset = menu.addAction("Reset Column Order && Widths");
+    connect(a_reset, &QAction::triggered, this, [this, &view]() {
+        auto* hdr = view.table->horizontalHeader();
+        view.restoring_layout = true;
         hdr->blockSignals(true);
         for (int logical = 0; logical < static_cast<int>(kExplorerColumns.size()); ++logical) {
             const int cur_v = hdr->visualIndex(logical);
             if (cur_v != logical) hdr->moveSection(cur_v, logical);
+            view.table->setColumnWidth(logical, kExplorerColumns[static_cast<size_t>(logical)].default_width);
         }
         hdr->blockSignals(false);
-        save_column_order();
+        view.restoring_layout = false;
+        save_view_layout(view, true);
     });
-    menu.exec(file_table_->horizontalHeader()->mapToGlobal(pos));
+    menu.exec(view.table->horizontalHeader()->mapToGlobal(pos));
 }
 
-void MainWindow::refresh_explorer() {
+void MainWindow::refresh_view(ExplorerView& view) {
     auto db = get_protected_db(cfg_);
-    all_chats_ = db.get_chat_counts();
-    filter_chat_list();
-    populate_explorer_table();
+    view.buckets = view.pending_only ? db.get_pending_bucket_counts() : db.get_chat_counts();
+    filter_view_bucket_list(view);
+    populate_view_table(view);
 }
 
-void MainWindow::filter_chat_list() {
-    const QString q = chat_filter_->text().trimmed().toLower();
-    chat_list_->blockSignals(true);
-    chat_list_->clear();
+void MainWindow::refresh_all_explorers() {
+    refresh_view(explorer_view_);
+    refresh_view(pending_view_);
+}
+
+void MainWindow::filter_view_bucket_list(ExplorerView& view) {
+    const QString prev_sel = view.chat_list->currentItem()
+                                 ? view.chat_list->currentItem()->data(Qt::UserRole).toString()
+                                 : QString("__ALL__");
+    const QString q = view.chat_filter->text().trimmed().toLower();
+    view.chat_list->blockSignals(true);
+    view.chat_list->clear();
     int total = 0;
-    for (const auto& [_, cnt] : all_chats_) total += cnt;
-    auto* all_it = new QListWidgetItem(QString("All Chats (%1)").arg(total), chat_list_);
+    for (const auto& [_, cnt] : view.buckets) total += cnt;
+    const QString all_label = view.pending_only
+                                  ? QString("All Awaiting Backup (%1)").arg(total)
+                                  : QString("All Chats (%1)").arg(total);
+    auto* all_it = new QListWidgetItem(all_label, view.chat_list);
     all_it->setData(Qt::UserRole, QString("__ALL__"));
-    for (const auto& [name, cnt] : all_chats_) {
+    int restore_row = 0;
+    for (const auto& [name, cnt] : view.buckets) {
         const QString qn = QString::fromStdString(name);
         if (!q.isEmpty() && !qn.toLower().contains(q)) continue;
-        auto* it = new QListWidgetItem(QString("%1 (%2)").arg(qn).arg(cnt), chat_list_);
+        auto* it = new QListWidgetItem(QString("%1 (%2)").arg(qn).arg(cnt), view.chat_list);
         it->setData(Qt::UserRole, qn);
+        if (qn == prev_sel) restore_row = view.chat_list->count() - 1;
     }
-    chat_list_->setCurrentRow(0);
-    chat_list_->blockSignals(false);
+    view.chat_list->setCurrentRow(restore_row);
+    view.chat_list->blockSignals(false);
 }
 
-void MainWindow::populate_explorer_table() {
-    auto* cur = chat_list_->currentItem();
-    const std::string chat_sel = cur ? cur->data(Qt::UserRole).toString().toStdString() : "__ALL__";
-    const std::string search = global_search_->text().trimmed().toStdString();
+void MainWindow::populate_view_table(ExplorerView& view) {
+    auto* cur = view.chat_list->currentItem();
+    const std::string bucket_sel = cur ? cur->data(Qt::UserRole).toString().toStdString() : "__ALL__";
+    const std::string search = view.global_search->text().trimmed().toStdString();
     auto db = get_protected_db(cfg_);
-    current_rows_ = db.query_explorer_files(chat_sel, search);
+    view.rows = view.pending_only
+                    ? db.query_pending_files(bucket_sel, search)
+                    : db.query_explorer_files(bucket_sel, search);
 
-    file_table_->setSortingEnabled(false);
-    file_table_->setRowCount(static_cast<int>(current_rows_.size()));
-    for (int r = 0; r < static_cast<int>(current_rows_.size()); ++r) {
-        const auto& row = current_rows_[static_cast<size_t>(r)];
+    view.restoring_layout = true;
+    view.table->setSortingEnabled(false);
+    view.table->setRowCount(static_cast<int>(view.rows.size()));
+    for (int r = 0; r < static_cast<int>(view.rows.size()); ++r) {
+        const auto& row = view.rows[static_cast<size_t>(r)];
         const QString dims = (row.width > 0 && row.height > 0) ? QString("%1x%2").arg(row.width).arg(row.height) : "";
-        auto* c0 = new SortableTableItem(QString::fromStdString(row.file_name), 0, false);
-        c0->setData(Qt::UserRole, r);
-        file_table_->setItem(r, 0, c0);
-        file_table_->setItem(r, 1, new SortableTableItem(QString::fromStdString(row.chat_name), 0, false));
-        file_table_->setItem(r, 2, new SortableTableItem(QString::fromStdString(row.category), 0, false));
-        file_table_->setItem(r, 3, new SortableTableItem(QString::fromStdString(row.date_time), row.timestamp_ms, true));
-        file_table_->setItem(r, 4, new SortableTableItem(QString::fromStdString(row.month), 0, false));
-        file_table_->setItem(r, 5, new SortableTableItem(format_bytes_q(row.size_bytes), row.size_bytes, true));
-        file_table_->setItem(r, 6, new SortableTableItem(QString::fromStdString(row.direction), 0, false));
-        file_table_->setItem(r, 7, new SortableTableItem(QString::fromStdString(row.sender_jid), 0, false));
-        file_table_->setItem(r, 8, new SortableTableItem(QString::fromStdString(row.mime_type), 0, false));
-        file_table_->setItem(r, 9, new SortableTableItem(QString::fromStdString(row.caption), 0, false));
-        file_table_->setItem(r, 10, new SortableTableItem(QString::fromStdString(row.message_id), 0, false));
-        file_table_->setItem(r, 11, new SortableTableItem(row.duration_sec ? QString::number(row.duration_sec) : "", row.duration_sec, true));
-        file_table_->setItem(r, 12, new SortableTableItem(dims, 0, false));
-        file_table_->setItem(r, 13, new SortableTableItem(QString::fromStdString(row.drive_file_id), 0, false));
+        auto* serial_item = new SortableTableItem(QString::number(r + 1), r + 1, true);
+        serial_item->setData(Qt::UserRole, r);
+        serial_item->setTextAlignment(Qt::AlignCenter);
+        serial_item->setForeground(QColor("#94a3b8"));
+
+        view.table->setItem(r, 0, serial_item);
+        view.table->setItem(r, 1, new SortableTableItem(QString::fromStdString(row.file_name), 0, false));
+        view.table->setItem(r, 2, new SortableTableItem(QString::fromStdString(row.chat_name), 0, false));
+        view.table->setItem(r, 3, new SortableTableItem(QString::fromStdString(row.category), 0, false));
+        view.table->setItem(r, 4, new SortableTableItem(QString::fromStdString(row.date_time), row.timestamp_ms, true));
+        auto* cat_at_item = new SortableTableItem(QString::fromStdString(row.synced_from_pending_at), 0, false);
+        if (!row.synced_from_pending_at.empty()) cat_at_item->setForeground(QColor("#34d399"));
+        view.table->setItem(r, 5, cat_at_item);
+        view.table->setItem(r, 6, new SortableTableItem(QString::fromStdString(row.month), 0, false));
+        view.table->setItem(r, 7, new SortableTableItem(format_bytes_q(row.size_bytes), row.size_bytes, true));
+        view.table->setItem(r, 8, new SortableTableItem(QString::fromStdString(row.direction), 0, false));
+        view.table->setItem(r, 9, new SortableTableItem(QString::fromStdString(row.sender_jid), 0, false));
+        view.table->setItem(r, 10, new SortableTableItem(QString::fromStdString(row.mime_type), 0, false));
+        view.table->setItem(r, 11, new SortableTableItem(QString::fromStdString(row.caption), 0, false));
+        view.table->setItem(r, 12, new SortableTableItem(QString::fromStdString(row.message_id), 0, false));
+        view.table->setItem(r, 13, new SortableTableItem(row.duration_sec ? QString::number(row.duration_sec) : "", row.duration_sec, true));
+        view.table->setItem(r, 14, new SortableTableItem(dims, 0, false));
+        view.table->setItem(r, 15, new SortableTableItem(QString::fromStdString(row.drive_file_id), 0, false));
     }
-    file_table_->setSortingEnabled(true);
+
+    // Re-apply persisted sort column & direction, then renumber locked Serial number column 1..N
+    const std::string sort_col_key = view.cfg_prefix + "sort_column";
+    const std::string sort_ord_key = view.cfg_prefix + "sort_order";
+    int sort_col = find_column_index_by_key(cfg_.value(sort_col_key, "date_time"));
+    if (sort_col <= 0) sort_col = find_column_index_by_key("date_time");
+    const Qt::SortOrder sort_ord =
+        (cfg_.value(sort_ord_key, "desc") == "asc") ? Qt::AscendingOrder : Qt::DescendingOrder;
+
+    view.table->sortItems(sort_col, sort_ord);
+    view.table->horizontalHeader()->setSortIndicator(sort_col, sort_ord);
+    renumber_serial_column(view.table);
+    view.table->setSortingEnabled(true);
+    view.restoring_layout = false;
+}
+
+std::unique_ptr<CellDetailDialog> MainWindow::create_cell_detail_dialog(QTableWidget* table, int row_idx, int col_idx) {
+    if (!table || row_idx < 0 || col_idx < 0 || col_idx >= static_cast<int>(kExplorerColumns.size())) return nullptr;
+    auto* item = table->item(row_idx, col_idx);
+    if (!item) return nullptr;
+    const QString val = item->text().trimmed();
+    if (val.isEmpty()) return nullptr;
+    const QString col_name = QString::fromUtf8(kExplorerColumns[static_cast<size_t>(col_idx)].label);
+    const QString file_name = table->item(row_idx, 1) ? table->item(row_idx, 1)->text() : QString();
+    return std::make_unique<CellDetailDialog>(col_name, file_name, val, this);
+}
+
+void MainWindow::handle_cell_single_click(ExplorerView& view, int row_idx, int col_idx) {
+    if (!view.table || col_idx <= 0) return; // Skip locked Serial number column
+    auto* it = view.table->item(row_idx, col_idx);
+    if (!it || it->text().trimmed().isEmpty()) return;
+    pending_click_table_ = view.table;
+    pending_click_row_ = row_idx;
+    pending_click_col_ = col_idx;
+    if (cell_click_timer_) cell_click_timer_->start();
+}
+
+void MainWindow::show_cell_detail_popup(QTableWidget* table, int row_idx, int col_idx) {
+    auto dlg = create_cell_detail_dialog(table, row_idx, col_idx);
+    if (!dlg) return;
+    dlg->exec();
 }
 
 void MainWindow::open_explorer_row_local(const SyncedFileRow& row) {
     std::error_code ec;
     if (!row.local_path.empty() && std::filesystem::exists(row.local_path, ec)) {
-        logger_->info("Opening existing local file: " + row.local_path);
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(row.local_path)));
+        const QString native_p = QDir::toNativeSeparators(QString::fromStdString(row.local_path));
+        logger_->info("Opening existing local file: " + native_p.toStdString());
+        QDesktopServices::openUrl(QUrl::fromLocalFile(native_p));
         return;
     }
     if (row.drive_file_id.empty()) {
         QMessageBox::warning(this, "Cannot Open File", "No Google Drive File ID or local path available for this item.");
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(preview_mu_);
+        if (inflight_previews_.contains(row.drive_file_id)) {
+            logger_->debug("Preview fetch already in progress for '" + row.file_name + "' — skipping duplicate request.");
+            return;
+        }
+        inflight_previews_.insert(row.drive_file_id);
     }
     status_lbl_->setText(QString("Fetching '%1' from Google Drive to open locally...").arg(QString::fromStdString(row.file_name)));
     logger_->info("Fetching '" + row.file_name + "' (Drive ID: " + row.drive_file_id + ") to open locally...");
@@ -1284,39 +1704,48 @@ void MainWindow::open_explorer_row_local(const SyncedFileRow& row) {
     std::thread([this, cfg_copy, fid = row.drive_file_id, fn = row.file_name]() {
         try {
             const auto p = download_drive_file_for_preview(cfg_copy, fid, fn);
-            emit preview_ready_emitted(QString::fromStdString(p.string()));
+            emit preview_ready_emitted(QString::fromStdString(fid), QString::fromStdString(p.string()));
         } catch (const std::exception& exc) {
-            emit preview_failed_emitted(QString::fromUtf8(exc.what()));
+            emit preview_failed_emitted(QString::fromStdString(fid), QString::fromUtf8(exc.what()));
         }
     }).detach();
 }
 
-void MainWindow::open_explorer_row_default(int row_idx, int) {
-    auto* it = file_table_->item(row_idx, 0);
+void MainWindow::open_view_row_default(ExplorerView& view, int row_idx, int) {
+    auto* it = view.table->item(row_idx, 0);
     if (!it) return;
     const int idx = it->data(Qt::UserRole).toInt();
-    if (idx < 0 || idx >= static_cast<int>(current_rows_.size())) return;
-    open_explorer_row_local(current_rows_[static_cast<size_t>(idx)]);
+    if (idx < 0 || idx >= static_cast<int>(view.rows.size())) return;
+    open_explorer_row_local(view.rows[static_cast<size_t>(idx)]);
 }
 
-void MainWindow::explorer_row_menu(const QPoint& pos) {
-    const int r = file_table_->currentRow();
+void MainWindow::view_row_menu(ExplorerView& view, const QPoint& pos) {
+    const QModelIndex mi = view.table->indexAt(pos);
+    const int r = mi.isValid() ? mi.row() : view.table->currentRow();
+    const int c = mi.isValid() ? mi.column() : view.table->currentColumn();
     if (r < 0) return;
-    auto* it = file_table_->item(r, 0);
+    auto* it = view.table->item(r, 0);
     if (!it) return;
     const int idx = it->data(Qt::UserRole).toInt();
-    if (idx < 0 || idx >= static_cast<int>(current_rows_.size())) return;
-    const auto row = current_rows_[static_cast<size_t>(idx)];
+    if (idx < 0 || idx >= static_cast<int>(view.rows.size())) return;
+    const auto row = view.rows[static_cast<size_t>(idx)];
     const std::string url = !row.drive_web_link.empty() ? row.drive_web_link : drive_file_web_url(row.drive_file_id);
 
     QMenu menu(this);
+    QAction* a_cell = nullptr;
+    if (c > 0 && view.table->item(r, c) && !view.table->item(r, c)->text().trimmed().isEmpty()) {
+        a_cell = menu.addAction("View Full Cell Detail...");
+        menu.addSeparator();
+    }
     QAction* a_dl = menu.addAction("Open Locally (Fetch from Google Drive)");
     QAction* a_open = menu.addAction("Open in Google Drive (Browser)");
     QAction* a_copy = menu.addAction("Copy Google Drive Link");
     menu.addSeparator();
     QAction* a_assign = menu.addAction("Assign to Chat...");
-    QAction* chosen = menu.exec(file_table_->viewport()->mapToGlobal(pos));
-    if (chosen == a_dl) {
+    QAction* chosen = menu.exec(view.table->viewport()->mapToGlobal(pos));
+    if (a_cell && chosen == a_cell) {
+        show_cell_detail_popup(view.table, r, c);
+    } else if (chosen == a_dl) {
         open_explorer_row_local(row);
     } else if (chosen == a_open && !url.empty()) {
         QDesktopServices::openUrl(QUrl(QString::fromStdString(url)));
@@ -1328,11 +1757,13 @@ void MainWindow::explorer_row_menu(const QPoint& pos) {
     }
 }
 
-void MainWindow::export_csv() {
-    const QString out_p = QFileDialog::getSaveFileName(this, "Export Vault Explorer CSV", "whatsapp_vault_export.csv", "CSV Files (*.csv)");
+void MainWindow::export_view_csv(ExplorerView& view) {
+    const QString def_name = view.pending_only ? "whatsapp_awaiting_backup_export.csv" : "whatsapp_vault_export.csv";
+    const QString title = view.pending_only ? "Export Awaiting Backup CSV" : "Export Vault Explorer CSV";
+    const QString out_p = QFileDialog::getSaveFileName(this, title, def_name, "CSV Files (*.csv)");
     if (out_p.isEmpty()) return;
     auto db = get_protected_db(cfg_);
-    const auto rows = db.query_explorer_files();
+    const auto rows = view.pending_only ? db.query_pending_files("__ALL__", "") : db.query_explorer_files();
     std::ofstream f(out_p.toStdString());
     f << "\xEF\xBB\xBF";
     for (size_t i = 0; i < kExplorerColumns.size(); ++i) {
@@ -1340,10 +1771,12 @@ void MainWindow::export_csv() {
         f << csv_escape(kExplorerColumns[i].label);
     }
     f << '\n';
-    for (const auto& r : rows) {
+    for (size_t idx = 0; idx < rows.size(); ++idx) {
+        const auto& r = rows[idx];
         const std::string dims = (r.width > 0 && r.height > 0) ? (std::to_string(r.width) + "x" + std::to_string(r.height)) : "";
-        f << csv_escape(r.file_name) << ',' << csv_escape(r.chat_name) << ',' << csv_escape(r.category) << ','
-          << csv_escape(r.date_time) << ',' << csv_escape(r.month) << ',' << r.size_bytes << ','
+        f << (idx + 1) << ',' << csv_escape(r.file_name) << ',' << csv_escape(r.chat_name) << ','
+          << csv_escape(r.category) << ',' << csv_escape(r.date_time) << ','
+          << csv_escape(r.synced_from_pending_at) << ',' << csv_escape(r.month) << ',' << r.size_bytes << ','
           << csv_escape(r.direction) << ',' << csv_escape(r.sender_jid) << ',' << csv_escape(r.mime_type) << ','
           << csv_escape(r.caption) << ',' << csv_escape(r.message_id) << ',' << r.duration_sec << ','
           << csv_escape(dims) << ',' << csv_escape(r.drive_file_id) << '\n';
@@ -1374,8 +1807,8 @@ void MainWindow::refresh_contacts() {
 
 void MainWindow::assign_row_to_chat(const SyncedFileRow& row) {
     QStringList choices;
-    for (const auto& [name, _] : all_chats_) {
-        if (name == "_Pending_Next_Backup" || name == "_Orphaned_Deleted_Message") continue;
+    for (const auto& [name, _] : explorer_view_.buckets) {
+        if (is_pending_chat_name(name)) continue;
         choices << QString::fromStdString(name);
     }
     bool ok = false;
@@ -1389,12 +1822,16 @@ void MainWindow::assign_row_to_chat(const SyncedFileRow& row) {
         &ok);
     if (!ok || chosen.trimmed().isEmpty()) return;
     SyncedFileRow updated = row;
-    updated.chat_name = sanitize_folder_name(chosen.trimmed().toStdString());
+    const std::string target_chat = sanitize_folder_name(chosen.trimmed().toStdString());
+    if (is_pending_chat_name(row.chat_name) && !is_pending_chat_name(target_chat)) {
+        updated.synced_from_pending_at = local_now_str();
+    }
+    updated.chat_name = target_chat;
     auto db = get_protected_db(cfg_);
     db.upsert_synced_file(updated);
     logger_->success("Manually assigned '" + row.file_name + "' -> " + updated.chat_name);
     refresh_dashboard_stats();
-    refresh_explorer();
+    refresh_all_explorers();
 }
 
 void MainWindow::save_contact_overrides() {
@@ -1402,6 +1839,7 @@ void MainWindow::save_contact_overrides() {
                               ? cfg_["contacts_map"]
                               : nlohmann::json::object();
     auto db = get_protected_db(cfg_);
+    std::vector<ContactLidRow> batch;
     int files_renamed = 0;
     for (int i = 0; i < contacts_table_->rowCount(); ++i) {
         const std::string jid = contacts_table_->item(i, 0)->text().trimmed().toStdString();
@@ -1413,15 +1851,16 @@ void MainWindow::save_contact_overrides() {
             if (name != bare) {
                 cmap[jid] = name;
                 cmap[bare] = name;
-                db.upsert_contact_lid({jid, name, bare, lid, "override", ""});
+                batch.push_back({jid, name, bare, lid, "override", ""});
                 files_renamed += db.update_chat_name_by_jid(jid, sanitize_folder_name(name));
             }
         }
     }
+    db.upsert_contacts_lid_batch(batch);
     cfg_["contacts_map"] = cmap;
     save_config(cfg_);
     refresh_dashboard_stats();
-    refresh_explorer();
+    refresh_all_explorers();
     refresh_contacts();
     logger_->success("Saved contact & LID name overrides (" + std::to_string(files_renamed) + " indexed file rows updated).");
 }
@@ -1442,18 +1881,21 @@ void MainWindow::import_contacts_file() {
                               ? cfg_["contacts_map"]
                               : nlohmann::json::object();
     auto db = get_protected_db(cfg_);
+    std::vector<ContactLidRow> batch;
+    batch.reserve(imported.size());
     int files_renamed = 0;
     for (const auto& [digits, name] : imported) {
         const std::string full_jid = digits + "@s.whatsapp.net";
         cmap[digits] = name;
         cmap[full_jid] = name;
-        db.upsert_contact_lid({full_jid, name, digits, "", "imported", ""});
+        batch.push_back({full_jid, name, digits, "", "imported", ""});
         files_renamed += db.update_chat_name_by_jid(digits, sanitize_folder_name(name));
     }
+    db.upsert_contacts_lid_batch(batch);
     cfg_["contacts_map"] = cmap;
     save_config(cfg_);
     refresh_dashboard_stats();
-    refresh_explorer();
+    refresh_all_explorers();
     refresh_contacts();
     logger_->success("Imported " + std::to_string(imported.size()) + " contacts (" +
                      std::to_string(files_renamed) + " indexed file rows updated immediately).");
@@ -1492,11 +1934,11 @@ void MainWindow::import_config_json() {
 
 void MainWindow::browse_local_cache() {
     const QString d = QFileDialog::getExistingDirectory(this, "Select Local Cache Directory");
-    if (!d.isEmpty()) ed_cache_dir_->setText(d);
+    if (!d.isEmpty()) ed_cache_dir_->setText(QDir::toNativeSeparators(d));
 }
 
 void MainWindow::browse_drive_folder() {
-    save_settings_from_ui(true);
+    save_settings_from_ui(true, false);
     if (!build_gdrive_client(cfg_).is_authorized()) {
         QMessageBox::information(this, "Authorize First", "Please authorize Google Drive before browsing Drive folders.");
         return;
@@ -1509,7 +1951,7 @@ void MainWindow::browse_drive_folder() {
 }
 
 void MainWindow::authorize_gdrive() {
-    save_settings_from_ui(true);
+    save_settings_from_ui(true, false);
     if (cfg_.value("gdrive_client_id", "").empty()) {
         QMessageBox::warning(this, "Missing Client ID", "Please enter your OAuth Client ID or import client_secret.json first.");
         return;
@@ -1545,7 +1987,7 @@ void MainWindow::verify_and_heal_db() {
     QMessageBox::information(this, "Database Integrity Check", QString::fromStdString(res.detail));
 }
 
-void MainWindow::save_settings_from_ui(bool silent) {
+void MainWindow::save_settings_from_ui(bool silent, bool reset_timer) {
     cfg_["gdrive_client_id"] = ed_client_id_->text().trimmed().toStdString();
     cfg_["gdrive_client_secret"] = ed_client_secret_->text().trimmed().toStdString();
     cfg_["gdrive_source_folder_id"] = parse_drive_folder_id(ed_src_folder_->text().toStdString());
@@ -1572,19 +2014,24 @@ void MainWindow::save_settings_from_ui(bool silent) {
         if (logger_) logger_->set_min_level(lv);
     }
     if (!self_test_mode_) save_config(cfg_);
-    apply_auto_sync_schedule(true);
+    if (reset_timer) {
+        apply_auto_sync_schedule(true);
+    } else {
+        update_sync_countdown();
+    }
     if (!silent) logger_->success("Saved settings to config.json.");
 }
 
 void MainWindow::start_sync() {
     if (worker_running_.exchange(true)) return;
-    save_settings_from_ui(true);
+    save_settings_from_ui(true, false);
     stop_flag_ = false;
     btn_sync_->setEnabled(false);
     btn_refile_->setEnabled(false);
     btn_stop_->setEnabled(true);
     progress_bar_->setValue(0);
     eta_label_->setText("ETA: calculating...");
+    update_sync_countdown();
     auto cfg_copy = cfg_;
     std::thread([this, cfg_copy]() {
         try {
@@ -1604,7 +2051,7 @@ void MainWindow::start_sync() {
 
 void MainWindow::start_recategorize() {
     if (worker_running_.exchange(true)) return;
-    save_settings_from_ui(true);
+    save_settings_from_ui(true, false);
     stop_flag_ = false;
     btn_refile_->setEnabled(false);
     auto cfg_copy = cfg_;

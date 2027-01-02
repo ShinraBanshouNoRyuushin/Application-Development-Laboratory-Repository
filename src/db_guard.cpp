@@ -53,19 +53,32 @@ std::string col_text(sqlite3_stmt* st, int idx) {
 
 nlohmann::json row_to_json(const SyncedFileRow& r) {
     return {
-        {"file_key", r.file_key},         {"rel_path", r.rel_path},
-        {"file_name", r.file_name},       {"chat_id", r.chat_id},
-        {"chat_name", r.chat_name},       {"category", r.category},
-        {"month", r.month},               {"timestamp_ms", r.timestamp_ms},
-        {"date_time", r.date_time},       {"size_bytes", r.size_bytes},
-        {"direction", r.direction},       {"sender_jid", r.sender_jid},
-        {"mime_type", r.mime_type},       {"caption", r.caption},
-        {"media_hash", r.media_hash},     {"message_id", r.message_id},
-        {"duration_sec", r.duration_sec}, {"width", r.width},
-        {"height", r.height},             {"drive_file_id", r.drive_file_id},
-        {"drive_md5", r.drive_md5},       {"drive_web_link", r.drive_web_link},
-        {"drive_parent_id", r.drive_parent_id}, {"local_path", r.local_path},
+        {"file_key", r.file_key},
+        {"rel_path", r.rel_path},
+        {"file_name", r.file_name},
+        {"chat_id", r.chat_id},
+        {"chat_name", r.chat_name},
+        {"category", r.category},
+        {"month", r.month},
+        {"timestamp_ms", r.timestamp_ms},
+        {"date_time", r.date_time},
+        {"size_bytes", r.size_bytes},
+        {"direction", r.direction},
+        {"sender_jid", r.sender_jid},
+        {"mime_type", r.mime_type},
+        {"caption", r.caption},
+        {"media_hash", r.media_hash},
+        {"message_id", r.message_id},
+        {"duration_sec", r.duration_sec},
+        {"width", r.width},
+        {"height", r.height},
+        {"drive_file_id", r.drive_file_id},
+        {"drive_md5", r.drive_md5},
+        {"drive_web_link", r.drive_web_link},
+        {"drive_parent_id", r.drive_parent_id},
+        {"local_path", r.local_path},
         {"updated_at", r.updated_at},
+        {"synced_from_pending_at", r.synced_from_pending_at},
     };
 }
 
@@ -96,6 +109,38 @@ SyncedFileRow row_from_json(const nlohmann::json& j) {
     r.drive_parent_id = j.value("drive_parent_id", "");
     r.local_path = j.value("local_path", "");
     r.updated_at = j.value("updated_at", "");
+    r.synced_from_pending_at = j.value("synced_from_pending_at", "");
+    return r;
+}
+
+SyncedFileRow row_from_stmt(sqlite3_stmt* st) {
+    SyncedFileRow r;
+    r.file_key = col_text(st, 0);
+    r.rel_path = col_text(st, 1);
+    r.file_name = col_text(st, 2);
+    r.chat_id = col_text(st, 3);
+    r.chat_name = col_text(st, 4);
+    r.category = col_text(st, 5);
+    r.month = col_text(st, 6);
+    r.timestamp_ms = sqlite3_column_int64(st, 7);
+    r.date_time = col_text(st, 8);
+    r.size_bytes = sqlite3_column_int64(st, 9);
+    r.direction = col_text(st, 10);
+    r.sender_jid = col_text(st, 11);
+    r.mime_type = col_text(st, 12);
+    r.caption = col_text(st, 13);
+    r.media_hash = col_text(st, 14);
+    r.message_id = col_text(st, 15);
+    r.duration_sec = sqlite3_column_int64(st, 16);
+    r.width = sqlite3_column_int64(st, 17);
+    r.height = sqlite3_column_int64(st, 18);
+    r.drive_file_id = col_text(st, 19);
+    r.drive_md5 = col_text(st, 20);
+    r.drive_web_link = col_text(st, 21);
+    r.drive_parent_id = col_text(st, 22);
+    r.local_path = col_text(st, 23);
+    r.updated_at = col_text(st, 24);
+    r.synced_from_pending_at = col_text(st, 25);
     return r;
 }
 
@@ -108,7 +153,18 @@ void exec_sql(sqlite3* conn, const char* sql) {
     }
 }
 
+constexpr const char* kPendingWhereClause =
+    "(chat_name IS NULL OR chat_name = '' OR chat_name = '_Pending_Next_Backup' "
+    "OR chat_name = '_Orphaned_Deleted_Message' OR chat_name LIKE '% [Live-Notif]')";
+
 } // namespace
+
+bool is_pending_chat_name(const std::string& chat_name) {
+    return chat_name.empty() ||
+           chat_name == "_Pending_Next_Backup" ||
+           chat_name == "_Orphaned_Deleted_Message" ||
+           chat_name.ends_with(" [Live-Notif]");
+}
 
 std::string sha256_file_hex(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::binary);
@@ -161,7 +217,7 @@ std::pair<bool, std::string> check_sqlite_integrity(const std::filesystem::path&
 
 void ensure_state_schema(sqlite3* conn) {
     exec_sql(conn, "PRAGMA journal_mode=WAL;");
-    exec_sql(conn, "PRAGMA synchronous=FULL;");
+    exec_sql(conn, "PRAGMA synchronous=NORMAL;");
     exec_sql(conn, "PRAGMA foreign_keys=ON;");
     exec_sql(conn, "PRAGMA temp_store=MEMORY;");
     exec_sql(conn, "PRAGMA busy_timeout=15000;");
@@ -194,7 +250,8 @@ void ensure_state_schema(sqlite3* conn) {
              "drive_web_link TEXT DEFAULT '',"
              "drive_parent_id TEXT DEFAULT '',"
              "local_path TEXT DEFAULT '',"
-             "updated_at TEXT DEFAULT '');");
+             "updated_at TEXT DEFAULT '',"
+             "synced_from_pending_at TEXT DEFAULT '');");
     exec_sql(conn,
              "CREATE TABLE IF NOT EXISTS pulled_remote ("
              "remote_id TEXT PRIMARY KEY,"
@@ -234,21 +291,33 @@ void ensure_state_schema(sqlite3* conn) {
         return existing;
     };
 
-    // Migrate every column of synced_files (including core v2->v3 columns like month, file_key, rel_path, etc.)
     const auto synced_cols = migrate_table("synced_files", {
-        {"file_key", "TEXT DEFAULT ''"},       {"rel_path", "TEXT DEFAULT ''"},
-        {"file_name", "TEXT DEFAULT ''"},      {"chat_id", "TEXT DEFAULT ''"},
-        {"chat_name", "TEXT DEFAULT ''"},      {"category", "TEXT DEFAULT ''"},
-        {"month", "TEXT DEFAULT ''"},          {"timestamp_ms", "INTEGER DEFAULT 0"},
-        {"date_time", "TEXT DEFAULT ''"},      {"size_bytes", "INTEGER DEFAULT 0"},
-        {"direction", "TEXT DEFAULT ''"},      {"sender_jid", "TEXT DEFAULT ''"},
-        {"mime_type", "TEXT DEFAULT ''"},      {"caption", "TEXT DEFAULT ''"},
-        {"media_hash", "TEXT DEFAULT ''"},     {"message_id", "TEXT DEFAULT ''"},
-        {"duration_sec", "INTEGER DEFAULT 0"}, {"width", "INTEGER DEFAULT 0"},
-        {"height", "INTEGER DEFAULT 0"},       {"drive_file_id", "TEXT DEFAULT ''"},
-        {"drive_md5", "TEXT DEFAULT ''"},      {"drive_web_link", "TEXT DEFAULT ''"},
-        {"drive_parent_id", "TEXT DEFAULT ''"},{"local_path", "TEXT DEFAULT ''"},
+        {"file_key", "TEXT DEFAULT ''"},
+        {"rel_path", "TEXT DEFAULT ''"},
+        {"file_name", "TEXT DEFAULT ''"},
+        {"chat_id", "TEXT DEFAULT ''"},
+        {"chat_name", "TEXT DEFAULT ''"},
+        {"category", "TEXT DEFAULT ''"},
+        {"month", "TEXT DEFAULT ''"},
+        {"timestamp_ms", "INTEGER DEFAULT 0"},
+        {"date_time", "TEXT DEFAULT ''"},
+        {"size_bytes", "INTEGER DEFAULT 0"},
+        {"direction", "TEXT DEFAULT ''"},
+        {"sender_jid", "TEXT DEFAULT ''"},
+        {"mime_type", "TEXT DEFAULT ''"},
+        {"caption", "TEXT DEFAULT ''"},
+        {"media_hash", "TEXT DEFAULT ''"},
+        {"message_id", "TEXT DEFAULT ''"},
+        {"duration_sec", "INTEGER DEFAULT 0"},
+        {"width", "INTEGER DEFAULT 0"},
+        {"height", "INTEGER DEFAULT 0"},
+        {"drive_file_id", "TEXT DEFAULT ''"},
+        {"drive_md5", "TEXT DEFAULT ''"},
+        {"drive_web_link", "TEXT DEFAULT ''"},
+        {"drive_parent_id", "TEXT DEFAULT ''"},
+        {"local_path", "TEXT DEFAULT ''"},
         {"updated_at", "TEXT DEFAULT ''"},
+        {"synced_from_pending_at", "TEXT DEFAULT ''"},
     });
 
     // Non-destructively backfill from legacy v2.x column names if present
@@ -267,24 +336,28 @@ void ensure_state_schema(sqlite3* conn) {
     if (synced_cols.contains("dest_path")) {
         exec_sql(conn, "UPDATE synced_files SET local_path = dest_path WHERE (local_path IS NULL OR local_path = '') AND dest_path IS NOT NULL AND dest_path != '';");
     }
-    // Guarantee non-empty unique file_key for legacy rows before creating UNIQUE index for ON CONFLICT(file_key)
     exec_sql(conn, "UPDATE synced_files SET file_key = COALESCE(NULLIF(drive_file_id, ''), NULLIF(rel_path, ''), 'legacy:' || rowid) WHERE file_key IS NULL OR file_key = '';");
     exec_sql(conn, "UPDATE synced_files SET file_key = file_key || '#' || rowid WHERE rowid NOT IN (SELECT MIN(rowid) FROM synced_files GROUP BY file_key);");
     exec_sql(conn, "UPDATE synced_files SET month = substr(date_time, 1, 7) WHERE (month IS NULL OR month = '') AND length(date_time) >= 7;");
 
-    // Migrate pulled_remote & contacts_lid in case of legacy schemas
     migrate_table("pulled_remote", {
-        {"remote_id", "TEXT DEFAULT ''"},      {"remote_path", "TEXT DEFAULT ''"},
-        {"md5", "TEXT DEFAULT ''"},            {"size_bytes", "INTEGER DEFAULT 0"},
-        {"modified_time", "TEXT DEFAULT ''"},  {"synced_at", "TEXT DEFAULT ''"},
+        {"remote_id", "TEXT DEFAULT ''"},
+        {"remote_path", "TEXT DEFAULT ''"},
+        {"md5", "TEXT DEFAULT ''"},
+        {"size_bytes", "INTEGER DEFAULT 0"},
+        {"modified_time", "TEXT DEFAULT ''"},
+        {"synced_at", "TEXT DEFAULT ''"},
     });
     exec_sql(conn, "UPDATE pulled_remote SET remote_id = COALESCE(NULLIF(remote_path, ''), 'legacy_remote:' || rowid) WHERE remote_id IS NULL OR remote_id = '';");
     exec_sql(conn, "UPDATE pulled_remote SET remote_id = remote_id || '#' || rowid WHERE rowid NOT IN (SELECT MIN(rowid) FROM pulled_remote GROUP BY remote_id);");
 
     migrate_table("contacts_lid", {
-        {"jid", "TEXT DEFAULT ''"},            {"display_name", "TEXT DEFAULT ''"},
-        {"phone", "TEXT DEFAULT ''"},          {"lid", "TEXT DEFAULT ''"},
-        {"source", "TEXT DEFAULT ''"},         {"updated_at", "TEXT DEFAULT ''"},
+        {"jid", "TEXT DEFAULT ''"},
+        {"display_name", "TEXT DEFAULT ''"},
+        {"phone", "TEXT DEFAULT ''"},
+        {"lid", "TEXT DEFAULT ''"},
+        {"source", "TEXT DEFAULT ''"},
+        {"updated_at", "TEXT DEFAULT ''"},
     });
     exec_sql(conn, "UPDATE contacts_lid SET jid = 'legacy_jid:' || rowid WHERE jid IS NULL OR jid = '';");
     exec_sql(conn, "UPDATE contacts_lid SET jid = jid || '#' || rowid WHERE rowid NOT IN (SELECT MIN(rowid) FROM contacts_lid GROUP BY jid);");
@@ -314,14 +387,20 @@ ProtectedDatabase::ProtectedDatabase(const std::filesystem::path& state_dir,
     ensure_healthy_on_init();
 }
 
-sqlite3* ProtectedDatabase::open_connection() const {
+sqlite3* ProtectedDatabase::open_connection(bool run_schema) const {
     sqlite3* conn = nullptr;
     if (sqlite3_open(db_path_.string().c_str(), &conn) != SQLITE_OK) {
         std::string msg = conn ? sqlite3_errmsg(conn) : "sqlite3_open failed";
         if (conn) sqlite3_close(conn);
         throw std::runtime_error(msg);
     }
-    ensure_state_schema(conn);
+    sqlite3_busy_timeout(conn, 15000);
+    if (run_schema) {
+        ensure_state_schema(conn);
+    } else {
+        exec_sql(conn, "PRAGMA foreign_keys=ON;");
+        exec_sql(conn, "PRAGMA temp_store=MEMORY;");
+    }
     return conn;
 }
 
@@ -329,7 +408,7 @@ void ProtectedDatabase::ensure_healthy_on_init() {
     std::lock_guard<std::recursive_mutex> lock(mu_);
     std::error_code ec;
     if (!std::filesystem::exists(db_path_, ec)) {
-        sqlite3* conn = open_connection();
+        sqlite3* conn = open_connection(true);
         if (std::filesystem::exists(txlog_path_, ec)) {
             replay_txlog(conn);
         }
@@ -339,7 +418,7 @@ void ProtectedDatabase::ensure_healthy_on_init() {
     }
     auto [ok, _] = check_sqlite_integrity(db_path_);
     if (ok) {
-        sqlite3* conn = open_connection();
+        sqlite3* conn = open_connection(true);
         sqlite3_close(conn);
     } else {
         verify_and_heal();
@@ -347,13 +426,21 @@ void ProtectedDatabase::ensure_healthy_on_init() {
 }
 
 void ProtectedDatabase::append_tx(const std::string& op, const nlohmann::json& payload) {
-    nlohmann::json rec = {{"ts", utc_now_iso()}, {"op", op}, {"payload", payload}};
-    const std::string raw = rec.dump();
-    const uLong crc = ::crc32(0L, reinterpret_cast<const Bytef*>(raw.data()), static_cast<uInt>(raw.size()));
-    std::ostringstream oss;
-    oss << std::hex << std::setw(8) << std::setfill('0') << crc << '|' << raw << '\n';
+    append_tx_batch({{op, payload}});
+}
+
+void ProtectedDatabase::append_tx_batch(const std::vector<std::pair<std::string, nlohmann::json>>& entries) {
+    if (entries.empty()) return;
+    const std::string ts = utc_now_iso();
+    std::ostringstream buf;
+    for (const auto& [op, payload] : entries) {
+        nlohmann::json rec = {{"ts", ts}, {"op", op}, {"payload", payload}};
+        const std::string raw = rec.dump();
+        const uLong crc = ::crc32(0L, reinterpret_cast<const Bytef*>(raw.data()), static_cast<uInt>(raw.size()));
+        buf << std::hex << std::setw(8) << std::setfill('0') << crc << '|' << raw << '\n';
+    }
     std::ofstream f(txlog_path_, std::ios::out | std::ios::app);
-    f << oss.str();
+    f << buf.str();
     f.flush();
 }
 
@@ -426,8 +513,9 @@ void ProtectedDatabase::apply_upsert_synced_file(sqlite3* conn, const SyncedFile
         "INSERT INTO synced_files ("
         "file_key, rel_path, file_name, chat_id, chat_name, category, month, timestamp_ms, date_time, "
         "size_bytes, direction, sender_jid, mime_type, caption, media_hash, message_id, duration_sec, "
-        "width, height, drive_file_id, drive_md5, drive_web_link, drive_parent_id, local_path, updated_at"
-        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "width, height, drive_file_id, drive_md5, drive_web_link, drive_parent_id, local_path, updated_at, "
+        "synced_from_pending_at"
+        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(file_key) DO UPDATE SET "
         "rel_path=excluded.rel_path, file_name=excluded.file_name, chat_id=excluded.chat_id, "
         "chat_name=excluded.chat_name, category=excluded.category, month=excluded.month, "
@@ -437,7 +525,8 @@ void ProtectedDatabase::apply_upsert_synced_file(sqlite3* conn, const SyncedFile
         "duration_sec=excluded.duration_sec, width=excluded.width, height=excluded.height, "
         "drive_file_id=excluded.drive_file_id, drive_md5=excluded.drive_md5, "
         "drive_web_link=excluded.drive_web_link, drive_parent_id=excluded.drive_parent_id, "
-        "local_path=excluded.local_path, updated_at=excluded.updated_at;";
+        "local_path=excluded.local_path, updated_at=excluded.updated_at, "
+        "synced_from_pending_at=COALESCE(NULLIF(excluded.synced_from_pending_at, ''), synced_files.synced_from_pending_at);";
 
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(conn, kSql, -1, &st, nullptr) != SQLITE_OK) {
@@ -469,6 +558,7 @@ void ProtectedDatabase::apply_upsert_synced_file(sqlite3* conn, const SyncedFile
     sqlite3_bind_text(st, 23, row.drive_parent_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 24, row.local_path.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 25, upd.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 26, row.synced_from_pending_at.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(st);
     sqlite3_finalize(st);
 }
@@ -522,7 +612,10 @@ void ProtectedDatabase::upsert_synced_file(const SyncedFileRow& row) {
 void ProtectedDatabase::upsert_synced_files_batch(const std::vector<SyncedFileRow>& rows) {
     if (rows.empty()) return;
     std::lock_guard<std::recursive_mutex> lock(mu_);
-    for (const auto& r : rows) append_tx("upsert_synced_file", row_to_json(r));
+    std::vector<std::pair<std::string, nlohmann::json>> tx_entries;
+    tx_entries.reserve(rows.size());
+    for (const auto& r : rows) tx_entries.emplace_back("upsert_synced_file", row_to_json(r));
+    append_tx_batch(tx_entries);
     sqlite3* conn = open_connection();
     exec_sql(conn, "BEGIN TRANSACTION;");
     for (const auto& r : rows) apply_upsert_synced_file(conn, r);
@@ -562,26 +655,56 @@ int ProtectedDatabase::prune_stale_rows(const std::set<std::string>& valid_keys)
 }
 
 void ProtectedDatabase::upsert_pulled_remote(const PulledRemoteRow& row) {
+    upsert_pulled_remotes_batch({row});
+}
+
+void ProtectedDatabase::upsert_pulled_remotes_batch(const std::vector<PulledRemoteRow>& rows) {
+    if (rows.empty()) return;
     std::lock_guard<std::recursive_mutex> lock(mu_);
-    append_tx("upsert_pulled_remote", {
-        {"remote_id", row.remote_id}, {"remote_path", row.remote_path},
-        {"md5", row.md5}, {"size_bytes", row.size_bytes},
-        {"modified_time", row.modified_time}, {"synced_at", row.synced_at},
-    });
+    std::vector<std::pair<std::string, nlohmann::json>> tx_entries;
+    tx_entries.reserve(rows.size());
+    for (const auto& row : rows) {
+        tx_entries.emplace_back("upsert_pulled_remote", nlohmann::json{
+            {"remote_id", row.remote_id},
+            {"remote_path", row.remote_path},
+            {"md5", row.md5},
+            {"size_bytes", row.size_bytes},
+            {"modified_time", row.modified_time},
+            {"synced_at", row.synced_at},
+        });
+    }
+    append_tx_batch(tx_entries);
     sqlite3* conn = open_connection();
-    apply_upsert_pulled_remote(conn, row);
+    exec_sql(conn, "BEGIN TRANSACTION;");
+    for (const auto& row : rows) apply_upsert_pulled_remote(conn, row);
+    exec_sql(conn, "COMMIT;");
     sqlite3_close(conn);
 }
 
 void ProtectedDatabase::upsert_contact_lid(const ContactLidRow& row) {
+    upsert_contacts_lid_batch({row});
+}
+
+void ProtectedDatabase::upsert_contacts_lid_batch(const std::vector<ContactLidRow>& rows) {
+    if (rows.empty()) return;
     std::lock_guard<std::recursive_mutex> lock(mu_);
-    append_tx("upsert_contact_lid", {
-        {"jid", row.jid}, {"display_name", row.display_name},
-        {"phone", row.phone}, {"lid", row.lid},
-        {"source", row.source}, {"updated_at", row.updated_at},
-    });
+    std::vector<std::pair<std::string, nlohmann::json>> tx_entries;
+    tx_entries.reserve(rows.size());
+    for (const auto& row : rows) {
+        tx_entries.emplace_back("upsert_contact_lid", nlohmann::json{
+            {"jid", row.jid},
+            {"display_name", row.display_name},
+            {"phone", row.phone},
+            {"lid", row.lid},
+            {"source", row.source},
+            {"updated_at", row.updated_at},
+        });
+    }
+    append_tx_batch(tx_entries);
     sqlite3* conn = open_connection();
-    apply_upsert_contact_lid(conn, row);
+    exec_sql(conn, "BEGIN TRANSACTION;");
+    for (const auto& row : rows) apply_upsert_contact_lid(conn, row);
+    exec_sql(conn, "COMMIT;");
     sqlite3_close(conn);
 }
 
@@ -634,6 +757,11 @@ DbStats ProtectedDatabase::get_stats() const {
         if (sqlite3_step(st) == SQLITE_ROW) s.pulled_remote = sqlite3_column_int64(st, 0);
         sqlite3_finalize(st);
     }
+    const std::string p_sql = std::string("SELECT COUNT(*) FROM synced_files WHERE ") + kPendingWhereClause + ";";
+    if (sqlite3_prepare_v2(conn, p_sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) s.pending_files = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+    }
     sqlite3_close(conn);
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(snapshots_dir_, ec)) {
@@ -660,6 +788,26 @@ std::vector<std::pair<std::string, int>> ProtectedDatabase::get_chat_counts() co
     return out;
 }
 
+std::vector<std::pair<std::string, int>> ProtectedDatabase::get_pending_bucket_counts() const {
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::vector<std::pair<std::string, int>> out;
+    sqlite3* conn = open_connection();
+    sqlite3_stmt* st = nullptr;
+    const std::string sql =
+        std::string("SELECT COALESCE(NULLIF(chat_name, ''), '_Pending_Next_Backup') AS cname, COUNT(*) AS cnt "
+                    "FROM synced_files WHERE ") +
+        kPendingWhereClause +
+        " GROUP BY cname ORDER BY cname COLLATE NOCASE ASC;";
+    if (sqlite3_prepare_v2(conn, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            out.emplace_back(col_text(st, 0), sqlite3_column_int(st, 1));
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(conn);
+    return out;
+}
+
 std::vector<SyncedFileRow> ProtectedDatabase::query_explorer_files(const std::string& chat_name,
                                                                    const std::string& search_text) const {
     std::lock_guard<std::recursive_mutex> lock(mu_);
@@ -669,7 +817,7 @@ std::vector<SyncedFileRow> ProtectedDatabase::query_explorer_files(const std::st
         "SELECT file_key, rel_path, file_name, chat_id, chat_name, category, month, "
         "timestamp_ms, date_time, size_bytes, direction, sender_jid, mime_type, caption, "
         "media_hash, message_id, duration_sec, width, height, drive_file_id, drive_md5, "
-        "drive_web_link, drive_parent_id, local_path, updated_at FROM synced_files";
+        "drive_web_link, drive_parent_id, local_path, updated_at, synced_from_pending_at FROM synced_files";
     std::vector<std::string> clauses;
     std::vector<std::string> binds;
     if (!chat_name.empty() && chat_name != "__ALL__") {
@@ -677,9 +825,11 @@ std::vector<SyncedFileRow> ProtectedDatabase::query_explorer_files(const std::st
         binds.push_back(chat_name);
     }
     if (!search_text.empty()) {
-        clauses.push_back("(file_name LIKE ? OR chat_name LIKE ? OR category LIKE ? OR date_time LIKE ? OR caption LIKE ?)");
+        clauses.push_back(
+            "(file_name LIKE ? OR chat_name LIKE ? OR category LIKE ? OR date_time LIKE ? "
+            "OR caption LIKE ? OR synced_from_pending_at LIKE ?)");
         const std::string like = "%" + search_text + "%";
-        for (int i = 0; i < 5; ++i) binds.push_back(like);
+        for (int i = 0; i < 6; ++i) binds.push_back(like);
     }
     if (!clauses.empty()) {
         sql += " WHERE ";
@@ -695,33 +845,43 @@ std::vector<SyncedFileRow> ProtectedDatabase::query_explorer_files(const std::st
             sqlite3_bind_text(st, static_cast<int>(i + 1), binds[i].c_str(), -1, SQLITE_TRANSIENT);
         }
         while (sqlite3_step(st) == SQLITE_ROW) {
-            SyncedFileRow r;
-            r.file_key = col_text(st, 0);
-            r.rel_path = col_text(st, 1);
-            r.file_name = col_text(st, 2);
-            r.chat_id = col_text(st, 3);
-            r.chat_name = col_text(st, 4);
-            r.category = col_text(st, 5);
-            r.month = col_text(st, 6);
-            r.timestamp_ms = sqlite3_column_int64(st, 7);
-            r.date_time = col_text(st, 8);
-            r.size_bytes = sqlite3_column_int64(st, 9);
-            r.direction = col_text(st, 10);
-            r.sender_jid = col_text(st, 11);
-            r.mime_type = col_text(st, 12);
-            r.caption = col_text(st, 13);
-            r.media_hash = col_text(st, 14);
-            r.message_id = col_text(st, 15);
-            r.duration_sec = sqlite3_column_int64(st, 16);
-            r.width = sqlite3_column_int64(st, 17);
-            r.height = sqlite3_column_int64(st, 18);
-            r.drive_file_id = col_text(st, 19);
-            r.drive_md5 = col_text(st, 20);
-            r.drive_web_link = col_text(st, 21);
-            r.drive_parent_id = col_text(st, 22);
-            r.local_path = col_text(st, 23);
-            r.updated_at = col_text(st, 24);
-            out.push_back(std::move(r));
+            out.push_back(row_from_stmt(st));
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(conn);
+    return out;
+}
+
+std::vector<SyncedFileRow> ProtectedDatabase::query_pending_files(const std::string& bucket,
+                                                                  const std::string& search_text) const {
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::vector<SyncedFileRow> out;
+    sqlite3* conn = open_connection();
+    std::string sql =
+        "SELECT file_key, rel_path, file_name, chat_id, chat_name, category, month, "
+        "timestamp_ms, date_time, size_bytes, direction, sender_jid, mime_type, caption, "
+        "media_hash, message_id, duration_sec, width, height, drive_file_id, drive_md5, "
+        "drive_web_link, drive_parent_id, local_path, updated_at, synced_from_pending_at FROM synced_files WHERE ";
+    sql += kPendingWhereClause;
+    std::vector<std::string> binds;
+    if (!bucket.empty() && bucket != "__ALL__") {
+        sql += " AND COALESCE(NULLIF(chat_name, ''), '_Pending_Next_Backup') = ?";
+        binds.push_back(bucket);
+    }
+    if (!search_text.empty()) {
+        sql += " AND (file_name LIKE ? OR chat_name LIKE ? OR category LIKE ? OR date_time LIKE ? OR caption LIKE ?)";
+        const std::string like = "%" + search_text + "%";
+        for (int i = 0; i < 5; ++i) binds.push_back(like);
+    }
+    sql += " ORDER BY timestamp_ms DESC, file_name ASC;";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(conn, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        for (size_t i = 0; i < binds.size(); ++i) {
+            sqlite3_bind_text(st, static_cast<int>(i + 1), binds[i].c_str(), -1, SQLITE_TRANSIENT);
+        }
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            out.push_back(row_from_stmt(st));
         }
         sqlite3_finalize(st);
     }
@@ -730,14 +890,21 @@ std::vector<SyncedFileRow> ProtectedDatabase::query_explorer_files(const std::st
 }
 
 std::vector<SyncedFileRow> ProtectedDatabase::query_pending_drive_files() const {
-    auto out = query_explorer_files("_Pending_Next_Backup", "");
-    auto orph = query_explorer_files("_Orphaned_Deleted_Message", "");
-    out.insert(out.end(), std::make_move_iterator(orph.begin()), std::make_move_iterator(orph.end()));
-    // Also include provisional [Live-Notif] rows so they upgrade to exact msgstore metadata once daily backup lands
-    auto notif = query_explorer_files("__ALL__", "[Live-Notif]");
-    for (auto& r : notif) {
-        if (r.chat_name.ends_with(" [Live-Notif]")) out.push_back(std::move(r));
+    return query_pending_files("__ALL__", "");
+}
+
+std::map<std::string, std::pair<std::string, std::string>> ProtectedDatabase::query_existing_chat_states() const {
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::map<std::string, std::pair<std::string, std::string>> out;
+    sqlite3* conn = open_connection();
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(conn, "SELECT file_key, chat_name, synced_from_pending_at FROM synced_files;", -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            out[col_text(st, 0)] = {col_text(st, 1), col_text(st, 2)};
+        }
+        sqlite3_finalize(st);
     }
+    sqlite3_close(conn);
     return out;
 }
 
@@ -906,7 +1073,7 @@ HealResult ProtectedDatabase::verify_and_heal() {
         }
     }
 
-    sqlite3* conn = open_connection();
+    sqlite3* conn = open_connection(true);
     res.replayed_transactions = replay_txlog(conn);
     sqlite3_close(conn);
 

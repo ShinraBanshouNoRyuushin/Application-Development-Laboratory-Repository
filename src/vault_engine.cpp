@@ -286,6 +286,32 @@ void merge_wa_contacts_into(const std::filesystem::path& wa_db_path,
         }
     }
 
+    // Fallback Tables 4-7: wa_address_book, wa_contact_details, wa_contacts_created_within_wa, wa_vnames_localized
+    for (const char* extra_tbl : {"wa_address_book", "wa_contact_details", "wa_contacts_created_within_wa", "wa_vnames_localized"}) {
+        const auto ecols = get_table_columns(conn, extra_tbl);
+        const std::string jcol = ecols.contains("jid") ? "jid" : (ecols.contains("raw_jid") ? "raw_jid" : "");
+        if (jcol.empty()) continue;
+        std::string ncol;
+        for (const char* cand : {"display_name", "verified_name", "full_name", "wa_name", "given_name", "name"}) {
+            if (ecols.contains(cand)) { ncol = cand; break; }
+        }
+        if (ncol.empty()) continue;
+        const std::string esql = "SELECT " + jcol + ", " + ncol + " FROM " + extra_tbl +
+                                 " WHERE " + jcol + " IS NOT NULL AND " + ncol + " IS NOT NULL AND " + ncol + " != '';";
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(conn, esql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const std::string jid = col_text(st, 0);
+                const std::string nm = col_text(st, 1);
+                if (!jid.empty() && !nm.empty()) {
+                    insert_contact_keys(contacts, jid, nm, false);
+                    ++loaded;
+                }
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
     // Diagnostic dump if 0 contacts merged so user/dev sees exact wa.db contents
     if (loaded == 0 && logger) {
         std::string tbls;
@@ -332,6 +358,9 @@ int reresolve_db_rows_locally(ProtectedDatabase& db,
         if (hit && !hit->chat_name.empty()) {
             const std::string new_chat = sanitize_folder_name(hit->chat_name);
             if (new_chat == "_Pending_Next_Backup" || new_chat == "_Orphaned_Deleted_Message") continue;
+            if (is_pending_chat_name(r.chat_name) && !is_pending_chat_name(new_chat)) {
+                r.synced_from_pending_at = local_now_str();
+            }
             r.chat_id = hit->chat_id;
             r.chat_name = new_chat;
             if (!hit->month.empty()) r.month = hit->month;
@@ -407,6 +436,20 @@ bool is_whatsapp_internal_junk(const DriveFileMeta& f) {
 
 } // namespace
 
+std::string local_now_str() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &tt);
+#else
+    localtime_r(&tt, &tm_buf);
+#endif
+    std::ostringstream oss;
+    oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
+    return oss.str();
+}
+
 nlohmann::json default_config() {
     return {
         {"vault_root", ""},
@@ -431,8 +474,23 @@ nlohmann::json default_config() {
         {"cloud_auto_sync", false},
         {"cloud_sync_interval_minutes", 15},
         {"cloud_workers", 6},
-        {"visible_columns", nlohmann::json::array({"file_name", "chat_name", "category", "date_time", "size_bytes", "direction"})},
+        {"window_width", 1240},
+        {"window_height", 780},
+        {"window_x", -1},
+        {"window_y", -1},
+        {"window_maximized", false},
+        {"explorer_splitter_sizes", nlohmann::json::array({260, 920})},
+        {"pending_splitter_sizes", nlohmann::json::array({260, 920})},
+        {"visible_columns", nlohmann::json::array({"file_name", "chat_name", "category", "date_time", "synced_from_pending_at", "size_bytes", "direction"})},
         {"column_order", nlohmann::json::array()},
+        {"column_widths", nlohmann::json::object()},
+        {"sort_column", "date_time"},
+        {"sort_order", "desc"},
+        {"pending_visible_columns", nlohmann::json::array({"file_name", "chat_name", "category", "date_time", "size_bytes", "direction"})},
+        {"pending_column_order", nlohmann::json::array()},
+        {"pending_column_widths", nlohmann::json::object()},
+        {"pending_sort_column", "date_time"},
+        {"pending_sort_order", "desc"},
     };
 }
 
@@ -484,8 +542,10 @@ std::filesystem::path get_local_cache_dir(const nlohmann::json& cfg, const std::
     const auto root = !custom.empty() ? std::filesystem::path(custom)
                                       : ((base_dir.empty() ? get_app_base_dir() : base_dir) / "_local_cache");
     std::error_code ec;
-    std::filesystem::create_directories(root, ec);
-    return root;
+    auto norm = root;
+    norm.make_preferred();
+    std::filesystem::create_directories(norm, ec);
+    return norm;
 }
 
 std::filesystem::path get_state_dir(const nlohmann::json& cfg, const std::filesystem::path& base_dir) {
@@ -1187,10 +1247,15 @@ IndexSummary index_google_drive_master(
             if (v.is_string() && !v.get<std::string>().empty()) insert_contact_keys(contacts_map, k, v.get<std::string>(), true);
         }
     }
-    for (const auto& [jid, name] : contacts_map) {
-        if (jid.starts_with("tail10:")) continue;
-        const auto at = jid.find('@');
-        db.upsert_contact_lid({jid, name, at != std::string::npos ? jid.substr(0, at) : jid, "", "wa.db", ""});
+    {
+        std::vector<ContactLidRow> wa_contact_batch;
+        wa_contact_batch.reserve(contacts_map.size());
+        for (const auto& [jid, name] : contacts_map) {
+            if (jid.starts_with("tail10:")) continue;
+            const auto at = jid.find('@');
+            wa_contact_batch.push_back({jid, name, at != std::string::npos ? jid.substr(0, at) : jid, "", "wa.db", ""});
+        }
+        db.upsert_contacts_lid_batch(wa_contact_batch);
     }
 
     // 3. Perpetual media metadata accumulation across ALL persisted msgstore*.db.crypt15 files (oldest -> newest)
@@ -1201,22 +1266,33 @@ IndexSummary index_google_drive_master(
             const auto dec = ensure_decrypted_db(dbf);
             if (!dec.empty()) merge_msgstore_media_index_bundle(dec, contacts_map, media_bundle, logger);
         }
-        // Seed 1:1 chats from msgstore into contacts_lid without clobbering user overrides
+        // Seed 1:1 chats from msgstore into contacts_lid in a single deduplicated batch (fixes 10m41s freeze)
         std::map<std::string, ContactLidRow> existing_contacts;
         for (const auto& ec_row : db.query_contacts_lid()) existing_contacts[ec_row.jid] = ec_row;
+        std::map<std::string, ContactLidRow> dedup_contacts;
         for (const auto& dc : media_bundle.discovered_contacts) {
-            if (const auto it = existing_contacts.find(dc.jid); it != existing_contacts.end()) {
+            auto& slot = dedup_contacts[dc.jid];
+            if (slot.jid.empty() || (!dc.lid.empty() && slot.lid.empty()) ||
+                (dc.source == "wa.db" && slot.source != "wa.db")) {
+                slot = dc;
+            }
+        }
+        std::vector<ContactLidRow> msgstore_contact_batch;
+        msgstore_contact_batch.reserve(dedup_contacts.size());
+        for (const auto& [jid, dc] : dedup_contacts) {
+            if (const auto it = existing_contacts.find(jid); it != existing_contacts.end()) {
                 if (it->second.source == "override" || it->second.source == "imported") {
                     if (!dc.lid.empty() && it->second.lid.empty()) {
                         auto upd = it->second;
                         upd.lid = dc.lid;
-                        db.upsert_contact_lid(upd);
+                        msgstore_contact_batch.push_back(std::move(upd));
                     }
                     continue;
                 }
             }
-            db.upsert_contact_lid(dc);
+            msgstore_contact_batch.push_back(dc);
         }
+        db.upsert_contacts_lid_batch(msgstore_contact_batch);
         if (logger) {
             logger->info("Perpetual metadata index loaded " + std::to_string(media_bundle.by_name.size()) +
                          " named + " + std::to_string(media_bundle.by_size.size()) +
@@ -1283,13 +1359,20 @@ IndexSummary index_google_drive_master(
     int matched_size = 0;
     int pending_count = 0;
     int orphaned_count = 0;
+    const auto existing_states = db.query_existing_chat_states();
     std::vector<SyncedFileRow> batch;
     batch.reserve(256);
+    std::vector<PulledRemoteRow> pulled_batch;
+    pulled_batch.reserve(256);
 
     auto flush_batch = [&]() {
         if (!batch.empty()) {
             db.upsert_synced_files_batch(batch);
             batch.clear();
+        }
+        if (!pulled_batch.empty()) {
+            db.upsert_pulled_remotes_batch(pulled_batch);
+            pulled_batch.clear();
         }
     };
 
@@ -1372,9 +1455,22 @@ IndexSummary index_google_drive_master(
             row.drive_md5 = f.md5_checksum;
             row.drive_web_link = !f.web_view_link.empty() ? f.web_view_link : drive_file_web_url(f.id);
             row.drive_parent_id = f.parents.empty() ? "" : f.parents.front();
+            if (const auto sit = existing_states.find(row.file_key); sit != existing_states.end()) {
+                const std::string& prev_chat = sit->second.first;
+                const std::string& prev_synced_at = sit->second.second;
+                if (is_pending_chat_name(prev_chat) && has_m && !is_pending_chat_name(row.chat_name)) {
+                    row.synced_from_pending_at = local_now_str();
+                } else if (!prev_synced_at.empty()) {
+                    row.synced_from_pending_at = prev_synced_at;
+                }
+                // Preserve manual chat assignment if file is still unmatched in msgstore
+                if (!has_m && !notif_hit && !prev_chat.empty() && !is_pending_chat_name(prev_chat)) {
+                    row.chat_name = prev_chat;
+                }
+            }
             batch.push_back(std::move(row));
             if (!already_indexed) {
-                db.upsert_pulled_remote({f.id, f.rel_path, f.md5_checksum, f.size_bytes, f.modified_time, ""});
+                pulled_batch.push_back({f.id, f.rel_path, f.md5_checksum, f.size_bytes, f.modified_time, ""});
                 ++indexed;
             } else {
                 ++unchanged;
@@ -1469,10 +1565,13 @@ std::filesystem::path download_drive_file_for_preview(const nlohmann::json& cfg,
                                                       const std::filesystem::path& base_dir) {
     GDriveClient client = build_gdrive_client(cfg, base_dir);
     const std::string safe_name = sanitize_folder_name(file_name.empty() ? (drive_file_id + ".bin") : file_name);
-    const auto dest = get_preview_cache_dir(cfg, base_dir) / (drive_file_id.substr(0, std::min<size_t>(10, drive_file_id.size())) + "_" + safe_name);
+    auto dest = get_preview_cache_dir(cfg, base_dir) / (drive_file_id.substr(0, std::min<size_t>(10, drive_file_id.size())) + "_" + safe_name);
+    dest.make_preferred();
     std::error_code ec;
     if (std::filesystem::exists(dest, ec) && std::filesystem::file_size(dest, ec) > 0) return dest;
-    return client.download_file(drive_file_id, dest);
+    auto downloaded = client.download_file(drive_file_id, dest);
+    downloaded.make_preferred();
+    return downloaded;
 }
 
 } // namespace wvs

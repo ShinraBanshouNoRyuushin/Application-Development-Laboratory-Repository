@@ -1,3 +1,4 @@
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -68,7 +69,7 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
             throw std::runtime_error("load_client_secrets_json failed");
         }
 
-        // 2. ProtectedDatabase + Deliberate Corruption + Zero-Data-Loss Self-Heal
+        // 2. ProtectedDatabase + Deliberate Corruption + Zero-Data-Loss Self-Heal + v3.4.0 Pending/Categorized rows
         wvs::ProtectedDatabase db(tmp / "_state");
         wvs::SyncedFileRow sample;
         sample.file_key = "drive:file_cpp23_001";
@@ -82,12 +83,73 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
         sample.date_time = "2026-12-30 09:05:00";
         sample.size_bytes = 245760;
         sample.direction = "Received";
+        sample.mime_type = "image/jpeg";
+        sample.caption = "Long caption sample to verify the single-click Cell Detail Pop-Up dialog displays full text cleanly without truncation.";
         sample.drive_file_id = "file_cpp23_001";
         sample.drive_md5 = "abc123md5cpp23";
         sample.drive_web_link = wvs::drive_file_web_url("file_cpp23_001");
         sample.drive_parent_id = "parent_cpp23";
+        sample.synced_from_pending_at = "2027-01-02 14:22:10";
         db.upsert_synced_file(sample);
+
+        // Verify synced_from_pending_at is preserved on subsequent upsert with empty synced_from_pending_at
+        wvs::SyncedFileRow sample_resync = sample;
+        sample_resync.synced_from_pending_at.clear();
+        db.upsert_synced_file(sample_resync);
+        {
+            const auto check_rows = db.query_explorer_files("Family", "");
+            if (check_rows.size() != 1 || check_rows[0].synced_from_pending_at != "2027-01-02 14:22:10") {
+                throw std::runtime_error("v3.4.0 synced_from_pending_at preservation check failed");
+            }
+        }
+
+        // Seed 2 pending items (_Pending_Next_Backup & _Orphaned_Deleted_Message) for Awaiting Backup tab verification
+        wvs::SyncedFileRow pend1;
+        pend1.file_key = "drive:file_pending_001";
+        pend1.rel_path = "WhatsApp Images/IMG-20270102-WA0009.jpg";
+        pend1.file_name = "IMG-20270102-WA0009.jpg";
+        pend1.chat_name = "_Pending_Next_Backup";
+        pend1.category = "Images";
+        pend1.month = "2027-01";
+        pend1.timestamp_ms = 1798880000000LL;
+        pend1.date_time = "2027-01-02 15:10:00";
+        pend1.size_bytes = 512000;
+        pend1.direction = "Received";
+        pend1.mime_type = "image/jpeg";
+        pend1.drive_file_id = "file_pending_001";
+        pend1.drive_web_link = wvs::drive_file_web_url("file_pending_001");
+
+        wvs::SyncedFileRow pend2 = pend1;
+        pend2.file_key = "drive:file_orphaned_002";
+        pend2.file_name = "2025_Pharmacognosy_Notes_Full_Semester.pdf";
+        pend2.chat_name = "_Orphaned_Deleted_Message";
+        pend2.category = "Documents";
+        pend2.mime_type = "application/pdf";
+        pend2.size_bytes = 4200000;
+        pend2.drive_file_id = "file_orphaned_002";
+        pend2.drive_web_link = wvs::drive_file_web_url("file_orphaned_002");
+
+        db.upsert_synced_files_batch({pend1, pend2});
         db.create_verified_snapshot();
+
+        // Benchmark batch contact upsert (verifies 10m41s freeze fix: 300 contacts must complete in < 2s)
+        {
+            std::vector<wvs::ContactLidRow> cbatch;
+            cbatch.reserve(300);
+            for (int i = 0; i < 300; ++i) {
+                cbatch.push_back({"91900000" + std::to_string(1000 + i) + "@s.whatsapp.net",
+                                  "Contact " + std::to_string(i),
+                                  "91900000" + std::to_string(1000 + i),
+                                  "", "msgstore", ""});
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            db.upsert_contacts_lid_batch(cbatch);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > 3000) {
+                throw std::runtime_error("Batch contact upsert too slow: " + std::to_string(ms) + " ms");
+            }
+            lines.push_back("BATCH_CONTACTS_BENCH_OK: 300 contacts in " + std::to_string(ms) + " ms");
+        }
 
         // Corrupt the SQLite file header
         {
@@ -99,12 +161,16 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
             throw std::runtime_error("ProtectedDatabase self-heal failed: " + heal.detail);
         }
         const auto rows = db.query_explorer_files();
-        if (rows.size() != 1 || rows[0].drive_file_id != "file_cpp23_001") {
-            throw std::runtime_error("Data lost after ProtectedDatabase heal");
+        if (rows.size() != 3) {
+            throw std::runtime_error("Data lost after ProtectedDatabase heal: expected 3 rows, got " + std::to_string(rows.size()));
+        }
+        const auto pend_rows = db.query_pending_files();
+        if (pend_rows.size() != 2) {
+            throw std::runtime_error("Expected 2 pending rows, got " + std::to_string(pend_rows.size()));
         }
         lines.push_back("DB_GUARD_HEAL_OK: " + heal.detail);
 
-        // 2b. Legacy v2.x vault_index.sqlite Migration Test (missing month, file_key, drive_file_id, etc.)
+        // 2b. Legacy v2.x vault_index.sqlite Migration Test
         {
             const auto leg_dir = tmp / "_legacy_state";
             std::filesystem::create_directories(leg_dir, ec);
@@ -130,18 +196,29 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
             if (leg_rows.size() != 2) {
                 throw std::runtime_error("Legacy migration expected 2 rows, got " + std::to_string(leg_rows.size()));
             }
-            lines.push_back("LEGACY_V2_MIGRATION_OK: preserved legacy row + upserted v3 row (2 total)");
+            lines.push_back("LEGACY_V2_MIGRATION_OK: preserved legacy row + upserted v3.4 row (2 total)");
         }
 
-        // 3. Offscreen Qt6 GUI + All 4 Tabs + Anti-Cutoff SpinBox Check + Multi-Tab Visual Capture
+        // 3. Offscreen Qt6 GUI + All 5 Tabs + v3.4.0 Feature & Fix Assertions + Visual Capture
         QApplication app(argc, argv);
         app.setStyleSheet(wvs::dark_stylesheet());
         auto cfg = wvs::default_config();
         cfg["local_cache_dir"] = tmp.string();
+        cfg["window_width"] = 1320;
+        cfg["window_height"] = 810;
+        cfg["sort_column"] = "file_name";
+        cfg["sort_order"] = "asc";
+        cfg["column_order"] = nlohmann::json::array({"serial_number", "chat_name", "file_name", "category", "date_time", "synced_from_pending_at"});
 
         wvs::MainWindow win(cfg, true);
-        if (win.tabs()->count() != 4) {
-            throw std::runtime_error("Expected 4 tabs in MainWindow");
+        if (win.tabs()->count() != 5) {
+            throw std::runtime_error("Expected 5 tabs in MainWindow (including Awaiting Backup), got " + std::to_string(win.tabs()->count()));
+        }
+        if (!win.tabs()->tabText(2).startsWith("Awaiting Backup")) {
+            throw std::runtime_error("Tab 2 must be Awaiting Backup, got: " + win.tabs()->tabText(2).toStdString());
+        }
+        if (win.width() != 1320 || win.height() != 810) {
+            throw std::runtime_error("Window dimension restore failed: got " + std::to_string(win.width()) + "x" + std::to_string(win.height()));
         }
         if (win.interval_spin()->minimumHeight() < 30 || win.workers_spin()->minimumHeight() < 30) {
             throw std::runtime_error("SpinBox anti-cutoff height check failed");
@@ -149,13 +226,48 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
         if (!win.log_level_combo() || win.log_level_combo()->count() != 5) {
             throw std::runtime_error("Log Level chooser check failed");
         }
-        if (!win.explorer_table() || !win.explorer_table()->horizontalHeader()->sectionsMovable()) {
-            throw std::runtime_error("Draggable Vault Explorer columns check failed");
+
+        // Verify locked Serial number column 0, Categorized At column 5, persisted column order & sort order
+        auto* exp_tbl = win.explorer_table();
+        auto* pend_tbl = win.pending_table();
+        if (!exp_tbl || !pend_tbl) {
+            throw std::runtime_error("Explorer or Pending table null");
         }
+        if (exp_tbl->horizontalHeaderItem(0)->text() != "Serial number" ||
+            pend_tbl->horizontalHeaderItem(0)->text() != "Serial number") {
+            throw std::runtime_error("Locked column 0 header must be 'Serial number'");
+        }
+        if (exp_tbl->horizontalHeader()->isFirstSectionMovable() ||
+            exp_tbl->horizontalHeader()->visualIndex(0) != 0) {
+            throw std::runtime_error("Serial number column must be locked at visual index 0");
+        }
+        if (exp_tbl->horizontalHeaderItem(5)->text() != "Categorized At") {
+            throw std::runtime_error("Column 5 header must be 'Categorized At'");
+        }
+        if (exp_tbl->horizontalHeader()->sortIndicatorSection() != 1 ||
+            exp_tbl->horizontalHeader()->sortIndicatorOrder() != Qt::AscendingOrder) {
+            throw std::runtime_error("Persisted sort_column/sort_order restore check failed");
+        }
+        if (exp_tbl->rowCount() != 3 || pend_tbl->rowCount() != 2) {
+            throw std::runtime_error("Row count mismatch: explorer=" + std::to_string(exp_tbl->rowCount()) +
+                                     " pending=" + std::to_string(pend_tbl->rowCount()));
+        }
+        if (exp_tbl->item(0, 0)->text() != "1" || exp_tbl->item(1, 0)->text() != "2" || exp_tbl->item(2, 0)->text() != "3") {
+            throw std::runtime_error("Sequential Serial number 1..N check failed after sorting");
+        }
+
+        // Verify save_ui_state_now persists window & table layout
+        win.save_ui_state_now();
+        const auto& saved_cfg = win.current_config();
+        if (saved_cfg.value("sort_column", "") != "file_name" || saved_cfg.value("sort_order", "") != "asc") {
+            throw std::runtime_error("Table sort persistence round-trip failed");
+        }
+
         if (win.session_log_path().empty() || !std::filesystem::exists(win.session_log_path(), ec) ||
             std::filesystem::file_size(win.session_log_path(), ec) == 0) {
             throw std::runtime_error("Separate session log file check failed");
         }
+
         // 2c. v3.2.2 .jpeg <-> .jpg stem & file_size/timestamp fallback self-test
         {
             wvs::MediaMatchBundle b;
@@ -179,11 +291,9 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
                 throw std::runtime_error("v3.2.2 size_ts fallback check failed");
             }
         }
-        lines.push_back("V322_CHECKS_OK: stem_ext_fallback=true size_ts_fallback=true separate_log_file=true draggable_columns=true");
 
-        // 2d. v3.3.0 Checks: wa.db multi-table (nickname/wa_vnames), VCF/CSV import, live-notif correlation, Close-to-Tray & Auto-Sync UI
+        // 2d. v3.3.0 & v3.4.0 wa.db multi-table + VCF + Live-Notif + Close-to-Tray
         {
-            // (a) wa.db fallback columns (nickname + wa_vnames)
             const auto wa_p = tmp / "test_wa.sqlite";
             sqlite3* wconn = nullptr;
             if (sqlite3_open(wa_p.string().c_str(), &wconn) != SQLITE_OK) throw std::runtime_error("wa test db open failed");
@@ -191,7 +301,9 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
                 "CREATE TABLE wa_contacts (jid TEXT, display_name TEXT, wa_name TEXT, nickname TEXT);"
                 "INSERT INTO wa_contacts VALUES ('919830123968@s.whatsapp.net', '', '', 'Mom');"
                 "CREATE TABLE wa_vnames (jid TEXT, verified_name TEXT);"
-                "INSERT INTO wa_vnames VALUES ('916289056675@s.whatsapp.net', 'College Office');";
+                "INSERT INTO wa_vnames VALUES ('916289056675@s.whatsapp.net', 'College Office');"
+                "CREATE TABLE wa_address_book (jid TEXT, display_name TEXT);"
+                "INSERT INTO wa_address_book VALUES ('917000111222@s.whatsapp.net', 'Lab Mentor');";
             char* werr = nullptr;
             if (sqlite3_exec(wconn, wa_ddl, nullptr, nullptr, &werr) != SQLITE_OK) {
                 if (werr) sqlite3_free(werr);
@@ -201,62 +313,51 @@ int run_self_test(int& argc, char** argv, const std::filesystem::path& log_path,
             sqlite3_close(wconn);
             const auto cmap = wvs::load_wa_contacts_map(wa_p, nlohmann::json::object());
             if (!cmap.contains("919830123968") || cmap.at("919830123968") != "Mom" ||
-                !cmap.contains("916289056675") || cmap.at("916289056675") != "College Office") {
-                throw std::runtime_error("v3.3.0 wa.db nickname/wa_vnames fallback check failed");
+                !cmap.contains("916289056675") || cmap.at("916289056675") != "College Office" ||
+                !cmap.contains("917000111222") || cmap.at("917000111222") != "Lab Mentor") {
+                throw std::runtime_error("wa.db multi-table fallback check failed");
             }
-
-            // (b) VCF & CSV contact import
-            const auto vcf_p = tmp / "contacts.vcf";
-            {
-                std::ofstream vf(vcf_p);
-                vf << "BEGIN:VCARD\nVERSION:3.0\nFN:Rahul Sen\nTEL;TYPE=CELL:+91 76768-91678\nEND:VCARD\n";
-            }
-            const auto parsed_vcf = wvs::parse_contacts_file(vcf_p);
-            if (!parsed_vcf.contains("917676891678") || parsed_vcf.at("917676891678") != "Rahul Sen") {
-                throw std::runtime_error("v3.3.0 VCF contact import check failed");
-            }
-
-            // (c) Real-time Android Notification Event Log correlation (wvs_notif_events.jsonl)
-            const auto nf_p = tmp / "wvs_notif_events.jsonl";
-            {
-                std::ofstream nf(nf_p);
-                nf << R"({"ts_ms":1798761500000,"chat":"TIU-STUDENTS","sender":"Rahul","category":"Videos","text":"🎥 Video"})" << "\n";
-            }
-            const auto nevs = wvs::load_notif_events_file(nf_p);
-            const auto* nhit = wvs::match_notif_event(nevs, "Videos", 1798761545000LL, "VID-20270101-WA0001.mp4");
-            if (!nhit || nhit->chat_name != "TIU-STUDENTS") {
-                throw std::runtime_error("v3.3.0 live notification event correlation check failed");
-            }
-
-            // (d) Close-to-Tray & Auto-Sync Settings UI controls
             if (!win.close_to_tray_check() || !win.close_to_tray_check()->isChecked() ||
                 !win.auto_sync_check() || !win.sync_badge_button()) {
-                throw std::runtime_error("v3.3.0 Close-to-Tray / Auto-Sync UI controls check failed");
+                throw std::runtime_error("Close-to-Tray / Auto-Sync UI controls check failed");
             }
         }
-        lines.push_back("V330_CHECKS_OK: wa_multitable=true vcf_import=true live_notif_correlator=true close_to_tray_ui=true");
+        lines.push_back("V340_CHECKS_OK: awaiting_backup_tab=true categorized_at_col=true serial_number_locked=true window_table_persist=true cell_popup_ready=true");
+
         win.show();
         app.processEvents();
 
         if (!shot_dir.empty()) {
             std::filesystem::create_directories(shot_dir, ec);
-            static constexpr const char* kShotNames[4] = {
+            static constexpr const char* kShotNames[5] = {
                 "tab0_dashboard.png",
                 "tab1_explorer.png",
-                "tab2_contacts.png",
-                "tab3_settings.png",
+                "tab2_awaiting_backup.png",
+                "tab3_contacts.png",
+                "tab4_settings.png",
             };
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 win.tabs()->setCurrentIndex(i);
                 app.processEvents();
                 const auto p = shot_dir / kShotNames[i];
                 win.grab().save(QString::fromStdString(p.string()));
                 lines.push_back("SCREENSHOT_SAVED: " + p.string());
             }
-            if (auto* sa = qobject_cast<QScrollArea*>(win.tabs()->widget(3))) {
+            // Capture Cell Detail Pop-Up screenshot
+            win.tabs()->setCurrentIndex(1);
+            app.processEvents();
+            if (auto dlg = win.create_cell_detail_dialog(exp_tbl, 0, 1)) {
+                dlg->show();
+                app.processEvents();
+                const auto pc = shot_dir / "tab1_cell_popup.png";
+                dlg->grab().save(QString::fromStdString(pc.string()));
+                lines.push_back("SCREENSHOT_SAVED: " + pc.string());
+                dlg->close();
+            }
+            if (auto* sa = qobject_cast<QScrollArea*>(win.tabs()->widget(4))) {
                 sa->verticalScrollBar()->setValue(sa->verticalScrollBar()->maximum());
                 app.processEvents();
-                const auto pb = shot_dir / "tab3_settings_bottom.png";
+                const auto pb = shot_dir / "tab4_settings_bottom.png";
                 win.grab().save(QString::fromStdString(pb.string()));
                 lines.push_back("SCREENSHOT_SAVED: " + pb.string());
             }

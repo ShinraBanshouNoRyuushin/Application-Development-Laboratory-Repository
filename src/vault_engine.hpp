@@ -76,6 +76,7 @@ std::filesystem::path get_gdrive_token_path(const nlohmann::json& cfg, const std
 GDriveClient build_gdrive_client(const nlohmann::json& cfg, const std::filesystem::path& base_dir = {});
 ProtectedDatabase get_protected_db(const nlohmann::json& cfg, const std::filesystem::path& base_dir = {});
 
+std::string local_now_str();
 std::string sanitize_folder_name(const std::string& name);
 std::string detect_category(const std::string& rel_path, const std::string& file_name);
 
