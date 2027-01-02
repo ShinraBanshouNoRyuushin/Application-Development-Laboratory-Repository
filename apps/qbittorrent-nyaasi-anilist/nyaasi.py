@@ -2407,14 +2407,15 @@ _CRC_BRACKET_RE = re.compile(r'[\[(][0-9a-fA-F]{8}[\])]')
 _TECH_BRACKET_RE = re.compile(
     r'[\[(][^\]\)]*(?:\b(?:1080p|720p|480p|2160p|4k|web-?dl|webrip|bdrip|bluray|blu-ray|'
     r'hevc|x264|x265|h\.?264|h\.?265|av1|avc|10-?bit|8-?bit|aac|flac|opus|eac3|ac3|ddp|'
-    r'multi-?sub|multiple\s+subtitle|dual[- ]?audio|sub|subs|raw|batch|cr|amzn|nf|b-global|'
+    r'multi-?subs?|multiple\s+subtitle|dual[- ]?audio|multi[- ]?audio|sub|subs|raw|batch|cr|amzn|nf|b-global|'
     r'eng|jpn|por-br|spa|fre|ger|ita|rus|ara)\b)[^\]\)]*[\])]',
     re.IGNORECASE,
 )
 _PAREN_SEGMENT_RE = re.compile(r'\(([^()]{3,})\)')
 _EP_SPLIT_RE = re.compile(
     r'(?:\s+-\s+\d{1,4}(?:\.\d+)?(?:v\d+)?(?:\s|$|\(|\[)|'
-    r'\s+s\d{1,2}e\d{1,4}(?:v\d+)?(?:\s|$|\(|\[)|'
+    r'\s+s\d{1,2}e\d{1,4}(?:\s*[-~]\s*e?\d{1,4})?(?:v\d+)?(?:\s|$|\(|\[)|'
+    r'\s+(?!(?:19|20)\d\d\s*[-~]\s*(?:19|20)\d\d)\d{2,4}\s*[-~]\s*\d{2,4}(?:v\d+)?(?:\s|$|\(|\[)|'
     r'\s+(?:ep|episode)\s*\d{1,4}(?:\s|$|\(|\[)|'
     r'\s+\(\s*\d{1,4}\s*[-~]\s*\d{1,4}\s*\)|'
     r'\s+\(\s*(?:all\s+\d+\s+(?:parts?|episodes?|eps?|movies?|ovas?)|vol\.?\s*\d+(?:\s*[-~]\s*\d+)?)\s*\)|'
@@ -2552,6 +2553,16 @@ def _expand_title_variants(raw_title):
         base = pm.group("base").strip()
         if (len(base.split()) >= 2 and len(base) >= 5) or len(base) >= 8:
             variants.add(base)
+        fm_p = re.match(r'^(.+?)\s+(?:the\s+)?final\s+season$', base)
+        if fm_p:
+            fbase = fm_p.group(1).strip()
+            if (len(fbase.split()) >= 2 and len(fbase) >= 5) or len(fbase) >= 8:
+                variants.add(fbase)
+    fm = re.match(r'^(.+?)\s+(?:the\s+)?final\s+season$', norm)
+    if fm:
+        fbase = fm.group(1).strip()
+        if (len(fbase.split()) >= 2 and len(fbase) >= 5) or len(fbase) >= 8:
+            variants.add(fbase)
 
     # Order longest/exact original first so full titles match before shortened base forms
     ordered = sorted((v for v in variants if v), key=lambda x: (x != norm, -len(x), x))
@@ -2602,7 +2613,7 @@ def _extract_torrent_surfaces(torrent_name):
     head_clean = re.sub(
         r'\s*(?:'
         r'\(\s*(?:complete(?:\s+series|\s+collection)?|full\s+series|batch|weekly|uncensored|movie|dub|sub|'
-        r'seasons?\s+\d+(?:\s*[-~]\s*\d+)?|s0?\d+(?:\s*[-~]\s*s?0?\d+)?|'
+        r'seasons?\s+\d+(?:\s*[-~]\s*\d+)?(?:\s*\+\s*[^()]+)?|s0?\d+(?:\s*[-~]\s*s?0?\d+)?(?:\s*\+\s*[^()]+)?|'
         r'\d{1,4}\s*[-~]\s*\d{1,4}|'
         r'all\s+\d+\s+(?:parts?|episodes?|eps?|movies?|ovas?)|'
         r'vol\.?\s*\d+(?:\s*[-~]\s*\d+)?)\s*\)|'
@@ -2663,7 +2674,14 @@ def _extract_torrent_surfaces(torrent_name):
             for sub_p in re.split(r'\s*(?:/|\|)\s*', cleaned_p):
                 sub_p = sub_p.strip()
                 if sub_p and not _pure_tech_paren_re.match(sub_p):
-                    _add_seg(_normalize_title_text(sub_p))
+                    _norm_sub = _normalize_title_text(sub_p)
+                    _add_seg(_norm_sub)
+                    _m_psea = re.match(r'^season\s+\d{1,2}\s+(.{4,})$', _norm_sub)
+                    if _m_psea:
+                        _psub = _m_psea.group(1).strip()
+                        _add_seg(_psub)
+                        if core_head_norm and _psub not in core_head_norm:
+                            _add_seg(core_head_norm + " " + _psub)
         elif not _TECH_BRACKET_RE.fullmatch("(" + raw_p + ")"):
             for sub_p in re.split(r'\s*(?:/|\|)\s*', raw_p):
                 sub_p = sub_p.strip()
@@ -3561,6 +3579,9 @@ class AniListTitleMatcher(object):
                     if padded in core_pad or padded in full_pad:
                         if self._season_compatible(torrent_season, seasons) or (variant in self._subtitled_variants):
                             return 100.0, self._format_label(variant, torrent_season=torrent_season, torrent_part=torrent_part)
+        for seg in segments:
+            if seg in self._latin_terms and (self._season_compatible(torrent_season, self._latin_terms[seg]) or seg in self._subtitled_variants):
+                return 100.0, self._format_label(seg, torrent_season=torrent_season, torrent_part=torrent_part)
         for seg in segments:
             if seg in self._latin_short and self._season_compatible(torrent_season, self._latin_short[seg]):
                 return 100.0, self._format_label(seg, "exact-word", torrent_season=torrent_season, torrent_part=torrent_part)
