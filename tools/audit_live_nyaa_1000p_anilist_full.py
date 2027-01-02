@@ -83,7 +83,7 @@ def fetch_entire_anilist_db():
             "romaji": title,
             "english": syns[0] if syns else "",
             "synonyms": syns[1:8],
-            "all_titles": [title] + syns[:8],
+            "all_titles": [title] + syns,
         }
     offline_count = len(by_id)
 
