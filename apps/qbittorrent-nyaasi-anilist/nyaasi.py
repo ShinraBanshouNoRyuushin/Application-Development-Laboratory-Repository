@@ -2413,15 +2413,32 @@ _TECH_BRACKET_RE = re.compile(
 )
 _PAREN_SEGMENT_RE = re.compile(r'\(([^()]{3,})\)')
 _EP_SPLIT_RE = re.compile(
-    r'(?:\s+-\s+\d+(?:\.\d+)?(?:v\d+)?(?:\s|$|\(|\[)|'
-    r'\s+s\d{1,2}e\d{1,3}(?:v\d+)?(?:\s|$|\(|\[)|'
-    r'\s+(?:ep|episode)\s*\d+(?:\s|$|\(|\[)|'
+    r'(?:\s+-\s+\d{1,4}(?:\.\d+)?(?:v\d+)?(?:\s|$|\(|\[)|'
+    r'\s+s\d{1,2}e\d{1,4}(?:v\d+)?(?:\s|$|\(|\[)|'
+    r'\s+(?:ep|episode)\s*\d{1,4}(?:\s|$|\(|\[)|'
+    r'\s+\(\s*\d{1,4}\s*[-~]\s*\d{1,4}\s*\)|'
+    r'\s+\(\s*(?:all\s+\d+\s+(?:parts?|episodes?|eps?|movies?|ovas?)|vol\.?\s*\d+(?:\s*[-~]\s*\d+)?)\s*\)|'
     r'\s+\b(?:1080p|720p|480p|2160p|4k|web-?dl|webrip|bdrip|bluray)\b)',
     re.IGNORECASE,
 )
 _SEASON_TAIL_RE = re.compile(
-    r'^(?P<base>.+?)\s+(?:(?P<ord>\d+)(?:st|nd|rd|th)\s+season|season\s+(?P<snum>\d+)|s0?(?P<sshort>\d+)|(?P<roman>ii|iii|iv|v))$'
+    r'^(?P<base>.+?)\s+(?:'
+    r'(?P<ord>\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage)|'
+    r'(?P<word_ord>second|third|fourth|fifth|sixth)\s+(?:season|stage)|'
+    r'(?:season|stage)\s+(?P<snum>\d{1,2})|'
+    r's0?(?P<sshort>\d{1,2})|'
+    r'(?P<roman>ii|iii|iv|v|vi|vii|viii)|'
+    r'(?P<trailing_num>[2-9]))$'
 )
+_NON_SEASON_NUM_PREV = frozenset({
+    "part", "cour", "ep", "episode", "vol", "volume", "act", "chapter", "movie", "film",
+    "ova", "oad", "ona", "special", "no", "vs", "x", "ver", "v", "type", "unit", "zero",
+    "plus", "minus", "phase", "level", "grade", "class", "group", "team", "number", "code",
+    "area", "sector", "room", "floor", "day", "night", "year", "days", "hours", "minutes",
+    "seconds", "percent", "all", "top", "best", "first", "one", "the", "a", "an", "of", "in",
+    "to", "for", "and", "or", "with", "from", "at", "by", "on",
+})
+_WORD_ORD_TO_INT = {"second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6}
 _PART_TAIL_RE = re.compile(r'^(?P<base>.+?)\s+(?:part|cour)\s+\d+$')
 _ROMAN_TO_INT = {"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8}
 _INT_TO_ROMAN = {2: "ii", 3: "iii", 4: "iv", 5: "v"}
@@ -2488,13 +2505,28 @@ def _expand_title_variants(raw_title):
 
     variants = {norm}
 
-    # Handle season designators: "2nd season" / "season 2" / "s2" / "ii" <-> all equivalents
+    # Strip filler "the animation" when present in long titles (e.g. Disney Twisted-Wonderland The Animation: ...)
+    if " the animation" in norm:
+        no_anim = " ".join(norm.replace(" the animation", " ").split())
+        if len(no_anim) >= 8:
+            variants.add(no_anim)
+
+    # Handle season designators: "2nd season" / "2nd stage" / "second season" / "season 2" / "s2" / "ii" / trailing 2..9
     m = _SEASON_TAIL_RE.match(norm)
     if m:
         base = m.group("base").strip()
         roman = m.group("roman")
+        word_ord = m.group("word_ord")
+        trailing_num = m.group("trailing_num")
+        n = None
         if roman:
             n = _ROMAN_TO_INT.get(roman)
+        elif word_ord:
+            n = _WORD_ORD_TO_INT.get(word_ord.lower())
+        elif trailing_num:
+            b_words = base.split()
+            if ((len(b_words) >= 2 and len(base) >= 5) or len(base) >= 6) and (b_words[-1] not in _NON_SEASON_NUM_PREV):
+                n = int(trailing_num)
         else:
             num_str = m.group("ord") or m.group("snum") or m.group("sshort")
             try:
@@ -2505,6 +2537,7 @@ def _expand_title_variants(raw_title):
             suffix = "st" if n == 1 else ("nd" if n == 2 else ("rd" if n == 3 else "th"))
             variants.add("{0} season {1}".format(base, n))
             variants.add("{0} {1}{2} season".format(base, n, suffix))
+            variants.add("{0} {1}{2} stage".format(base, n, suffix))
             variants.add("{0} s{1}".format(base, n))
             variants.add("{0} s{1:02d}".format(base, n))
             variants.add("{0} {1}".format(base, n))
@@ -2567,11 +2600,21 @@ def _extract_torrent_surfaces(torrent_name):
     ep_m = _EP_SPLIT_RE.search(core_raw)
     head_raw = core_raw[:ep_m.start()] if ep_m else core_raw
     head_clean = re.sub(
-        r'\s*(?:\(\s*(?:complete(?:\s+series|\s+collection)?|full\s+series|batch|seasons?\s+\d+(?:\s*[-~]\s*\d+)?|s0?\d+(?:\s*[-~]\s*s?0?\d+)?)\s*\)|\b(?:complete\s+series|complete\s+collection|full\s+series)\b)',
+        r'\s*(?:'
+        r'\(\s*(?:complete(?:\s+series|\s+collection)?|full\s+series|batch|weekly|uncensored|movie|dub|sub|'
+        r'seasons?\s+\d+(?:\s*[-~]\s*\d+)?|s0?\d+(?:\s*[-~]\s*s?0?\d+)?|'
+        r'\d{1,4}\s*[-~]\s*\d{1,4}|'
+        r'all\s+\d+\s+(?:parts?|episodes?|eps?|movies?|ovas?)|'
+        r'vol\.?\s*\d+(?:\s*[-~]\s*\d+)?)\s*\)|'
+        r'\(\s*\(\s*vol\.?\s*\d+(?:\s*[-~]\s*\d+)?\s*\)|'
+        r'\s+-\s+movie\b|'
+        r'\b(?:complete\s+series|complete\s+collection|full\s+series)\b)',
         ' ',
         head_raw,
         flags=re.IGNORECASE,
     )
+    # Strip parenthetical release year like "(2026)" when preceded by a real title
+    head_clean = re.sub(r'(?<=\S)\s*\(\s*(?:19[89]\d|20[0-3]\d)\s*\)', ' ', head_clean)
     core_head_norm = _normalize_title_text(head_clean) or _normalize_title_text(head_raw) or core_norm
 
     # Build clean title segments for percentage similarity matching (main head, dual-title splits, paren alt titles)
@@ -2579,11 +2622,18 @@ def _extract_torrent_surfaces(torrent_name):
     seen_seg = set()
 
     def _add_seg(val):
-        if val and val not in seen_seg:
+        if val and val not in seen_seg and val not in _GENERIC_SYNONYM_STOPWORDS and not _GENERIC_DESIGNATOR_RE.match(val):
             seen_seg.add(val)
             segments.append(val)
 
     _add_seg(core_head_norm)
+    # Also add season-stripped head segment (e.g. "grotesqqque s01" -> "grotesqqque", "ao ashi s2" -> "ao ashi")
+    _m_head_sea = re.match(
+        r'^(.+?)\s+(?:s0?\d{1,2}|season\s+\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+(?:season|stage)|(?:second|third|fourth|fifth)\s+(?:season|stage))$',
+        core_head_norm,
+    )
+    if _m_head_sea and len(_m_head_sea.group(1).strip()) >= 3:
+        _add_seg(_m_head_sea.group(1).strip())
     for part in re.split(r'\s*(?:/|\|)\s*', head_raw):
         _add_seg(_normalize_title_text(part))
     _paren_meta_re = re.compile(
@@ -2615,6 +2665,20 @@ def _fuzzy_similarity_pct(target, candidate, min_ratio):
     t_len, c_len = len(target), len(candidate)
     if min(t_len, c_len) / float(max(t_len, c_len)) < min_ratio:
         return 0.0
+    # Guard against shared season suffixes inflating short base-title similarity
+    # (e.g. "gate season 2" vs "fate season 2" would otherwise score 92.3% on 4-char bases!)
+    _sf_re = r'\s+(?:season\s+\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+(?:season|stage)|s0?\d{1,2})$'
+    mt_sf = re.search(_sf_re, target)
+    mc_sf = re.search(_sf_re, candidate)
+    if mt_sf and mc_sf and mt_sf.group(0) == mc_sf.group(0):
+        t_base = target[:mt_sf.start()].strip()
+        c_base = candidate[:mc_sf.start()].strip()
+        if t_base and c_base and t_base != c_base:
+            if min(len(t_base), len(c_base)) / float(max(len(t_base), len(c_base))) < min_ratio:
+                return 0.0
+            if difflib.SequenceMatcher(None, t_base, c_base).ratio() < min_ratio:
+                return 0.0
+
     sm = difflib.SequenceMatcher(None, target, candidate)
     if sm.real_quick_ratio() < min_ratio or sm.quick_ratio() < min_ratio:
         return 0.0
@@ -2624,8 +2688,9 @@ def _fuzzy_similarity_pct(target, candidate, min_ratio):
 _SUBTITLE_SPLIT_RE = re.compile(r'\s*[:\uff1a]\s*|\s+[~\uff5e]\s+')
 _COMMA_SPLIT_RE = re.compile(r'\s*[,\u3001\uff0c]\s*')
 _ENTRY_SEASON_RE = re.compile(
-    r'(?:\b(?P<ord>\d{1,2})(?:st|nd|rd|th)\s+season\b|'
-    r'\bseason\s+(?P<snum>\d{1,2})\b|'
+    r'(?:\b(?P<ord>\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage)\b|'
+    r'\b(?P<word_ord>second|third|fourth|fifth|sixth)\s+(?:season|stage)\b|'
+    r'\b(?:season|stage)\s+(?P<snum>\d{1,2})\b|'
     r'\bs0?(?P<sshort>\d{1,2})\b|'
     r'\s+(?P<ord_end>2nd|3rd|4th|5th|6th|7th|8th)$|'
     r'\s+(?P<roman>ii|iii|iv|v|vi|vii|viii)$)',
@@ -2637,6 +2702,11 @@ _GENERIC_SYNONYM_STOPWORDS = frozenset({
     "tv", "the", "and", "plus", "new", "remake", "reboot", "final", "end",
 })
 _FRAGMENT_SYNONYM_RE = re.compile(r'^\d+\s*(?:&|\+|and)\s*', re.IGNORECASE)
+_GENERIC_DESIGNATOR_RE = re.compile(
+    r'^(?:(?:season|stage|part|cour|episode|ep|ova|oad|ona|special|specials|movie|film|vol|volume|s)\s*\d+|'
+    r'\d+(?:st|nd|rd|th)\s+(?:season|stage|part|cour))$',
+    re.IGNORECASE,
+)
 
 
 _STATUS_PRIORITY = {
@@ -2671,20 +2741,23 @@ def _extract_season_number_from_torrent(torrent_name):
         return None
     s = _FILE_EXT_RE.sub("", str(torrent_name))
     s = _CRC_BRACKET_RE.sub(" ", s)
-    m_sxe = re.search(r'\bS0?(\d{1,2})E\d{1,3}\b', s, re.IGNORECASE)
+    m_sxe = re.search(r'\bS0?(\d{1,2})E\d{1,4}\b', s, re.IGNORECASE)
     if m_sxe:
         n = int(m_sxe.group(1))
         return n if n >= 1 else None
-    m_ord = re.search(r'\b(\d{1,2})(?:st|nd|rd|th)\s+season\b', s, re.IGNORECASE)
+    m_ord = re.search(r'\b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|stage)\b', s, re.IGNORECASE)
     if m_ord:
         return int(m_ord.group(1))
-    m_snum = re.search(r'\bseason\s+(\d{1,2})\b', s, re.IGNORECASE)
+    m_word = re.search(r'\b(second|third|fourth|fifth|sixth)\s+(?:season|stage)\b', s, re.IGNORECASE)
+    if m_word:
+        return _WORD_ORD_TO_INT.get(m_word.group(1).lower())
+    m_snum = re.search(r'\b(?:season|stage)\s+(\d{1,2})\b', s, re.IGNORECASE)
     if m_snum:
         return int(m_snum.group(1))
     m_s = re.search(r'\bS0?(\d{1,2})(?:\s*[-\(\[\.]|\s|$)', s, re.IGNORECASE)
     if m_s:
         n = int(m_s.group(1))
-        if 1 <= n <= 20:
+        if 1 <= n <= 50:
             return n
     core_head, _, _, _ = _extract_torrent_surfaces(torrent_name)
     m_rom = re.search(r'\s+(ii|iii|iv|v|vi|vii|viii)$', core_head)
@@ -2697,11 +2770,11 @@ def _extract_season_number_from_torrent(torrent_name):
 
 
 _EP_NUM_PATTERNS = (
-    re.compile(r'\bS\d{1,2}E(\d{1,3})(?:v\d+)?\b', re.IGNORECASE),
-    re.compile(r'\s-\s(\d{1,3})(?:\.\d+)?(?:v\d+)?(?:\s|$|\(|\[)'),
-    re.compile(r'\b(?:ep|episode)\s*(\d{1,3})(?:v\d+)?\b', re.IGNORECASE),
+    re.compile(r'\bS\d{1,2}E(\d{1,4})(?:v\d+)?\b', re.IGNORECASE),
+    re.compile(r'\s-\s(\d{1,4})(?:\.\d+)?(?:v\d+)?(?:\s|$|\(|\[)'),
+    re.compile(r'\b(?:ep|episode)\s*(\d{1,4})(?:v\d+)?\b', re.IGNORECASE),
 )
-_BATCH_RANGE_RE = re.compile(r'\b(?:batch|\d{1,3}\s*(?:-|~)\s*\d{1,3}|complete\s+series)\b', re.IGNORECASE)
+_BATCH_RANGE_RE = re.compile(r'\b(?:batch|\d{1,4}\s*(?:-|~)\s*\d{1,4}|complete\s+series)\b', re.IGNORECASE)
 
 
 _SEASON_PART_NUM_STRIP_RE = re.compile(r'\b(?:season|part|cour)\s+\d{1,2}\b', re.IGNORECASE)
@@ -2738,18 +2811,26 @@ def _extract_season_number_from_title(norm_title):
     if not norm_title:
         return None
     m = _ENTRY_SEASON_RE.search(norm_title)
-    if not m:
-        return None
-    if m.group("roman"):
-        return _ROMAN_TO_INT.get(m.group("roman").lower())
-    if m.group("ord_end"):
-        return int(m.group("ord_end")[0])
-    num_str = m.group("ord") or m.group("snum") or m.group("sshort")
-    try:
-        n = int(num_str)
-        return n if n >= 1 else None
-    except (TypeError, ValueError):
-        return None
+    if m:
+        if m.group("roman"):
+            return _ROMAN_TO_INT.get(m.group("roman").lower())
+        if m.group("word_ord"):
+            return _WORD_ORD_TO_INT.get(m.group("word_ord").lower())
+        if m.group("ord_end"):
+            return int(m.group("ord_end")[0])
+        num_str = m.group("ord") or m.group("snum") or m.group("sshort")
+        try:
+            n = int(num_str)
+            return n if n >= 1 else None
+        except (TypeError, ValueError):
+            return None
+    m_tr = re.match(r'^(.+?)\s+([2-9])$', norm_title)
+    if m_tr:
+        base = m_tr.group(1).strip()
+        b_words = base.split()
+        if ((len(b_words) >= 2 and len(base) >= 5) or len(base) >= 6) and (b_words[-1] not in _NON_SEASON_NUM_PREV):
+            return int(m_tr.group(2))
+    return None
 
 
 def _is_valid_short_latin_term(variant):
@@ -2789,6 +2870,8 @@ def _is_safe_synonym(raw_synonym):
     if compact.isdigit() or len(compact) < 2:
         return False
     if norm in _GENERIC_SYNONYM_STOPWORDS:
+        return False
+    if _GENERIC_DESIGNATOR_RE.match(norm):
         return False
     return True
 
@@ -3004,12 +3087,22 @@ class AniListTitleMatcher(object):
             if ent["id"] is not None:
                 meta_tag = "id={0}, {1}".format(ent["id"], ent["status"]) if ent["status"] else "id={0}".format(ent["id"])
 
+            _ent_eps = int(ent.get("episodes") or 0)
+            _is_long_continuous = (_ent_eps >= 100 and ent_seasons == {1})
             for raw in ent["titles"]:
+                raw_season = _extract_season_number_from_title(_normalize_title_text(raw))
                 for variant in _expand_title_variants(raw):
                     if variant in self._blocklist_norm:
                         continue
                     v_season = _extract_season_number_from_title(variant)
-                    eff_seasons = ent_seasons if v_season is None else ({v_season} if ent_seasons is not None else None)
+                    if v_season is not None:
+                        eff_seasons = {v_season} if ent_seasons is not None else None
+                    elif raw_season is not None:
+                        eff_seasons = {raw_season} if ent_seasons is not None else None
+                    elif _is_long_continuous:
+                        eff_seasons = None
+                    else:
+                        eff_seasons = ent_seasons
                     if meta_tag:
                         if variant not in self._variant_meta:
                             self._variant_meta[variant] = meta_tag
@@ -3915,8 +4008,12 @@ def parse_inline_operators(text):
         spec = m_sz.group(1).strip()
         if ".." in spec:
             lo_s, hi_s = spec.split("..", 1)
-            ops["min_size_bytes"] = _parse_human_size_bytes(lo_s) if lo_s else None
-            ops["max_size_bytes"] = _parse_human_size_bytes(hi_s) if hi_s else None
+            lo_b = _parse_human_size_bytes(lo_s) if lo_s else None
+            hi_b = _parse_human_size_bytes(hi_s) if hi_s else None
+            if lo_b is not None and hi_b is not None and lo_b > hi_b:
+                lo_b, hi_b = hi_b, lo_b
+            ops["min_size_bytes"] = lo_b
+            ops["max_size_bytes"] = hi_b
         elif spec.startswith(">"):
             ops["min_size_bytes"] = _parse_human_size_bytes(spec[1:])
         elif spec.startswith("<"):
@@ -3942,9 +4039,14 @@ def parse_inline_operators(text):
 def _extract_release_group(torrent_name):
     """Extract release group name from '[Group] Title' or 'Title-VARYG'."""
     s = str(torrent_name or "").strip()
-    m = re.match(r'^\[([^\]]{2,24})\]', s)
+    m = re.match(r'^\[([^\]]{2,24})\]\s*', s)
     if m:
-        return m.group(1).strip()
+        rem = s[m.end():].strip()
+        is_bracketed_title = bool(
+            re.match(r'^(?:S0?\d{1,2}E\d|Season\s+\d|\d{1,2}(?:st|nd|rd|th)\s+(?:Season|Stage)\b|-\s*\d{1,4}\b)', rem, re.IGNORECASE)
+        )
+        if rem and not is_bracketed_title:
+            return m.group(1).strip()
     m2 = re.search(r'-([A-Za-z0-9]{3,16})(?:\s*\(|\s*\[|\.[a-z0-9]{2,4}$|$)', s)
     if m2:
         return m2.group(1).strip()
@@ -5360,8 +5462,10 @@ def _parse_release_slot(torrent_name, match_info=None):
     cm = _CRC32_BRACKET_RE.search(name)
     crc32 = cm.group(1).upper() if cm else ""
 
-    slot_key = "{0}|ep:{1}|{2}|{3}|{4}|{5}".format(
-        core_key, ep if ep is not None else "batch", group, stream_source, codec, audio
+    m_res = re.search(r'\b(2160p|1080p|720p|480p|4k)\b', name, re.IGNORECASE)
+    res_tok = ("2160p" if m_res.group(1).lower() == "4k" else m_res.group(1).lower()) if m_res else "DEFAULT"
+    slot_key = "{0}|ep:{1}|{2}|{3}|{4}|{5}|{6}".format(
+        core_key, ep if ep is not None else "batch", group, res_tok, stream_source, codec, audio
     )
     return {
         "slot_key": slot_key,
