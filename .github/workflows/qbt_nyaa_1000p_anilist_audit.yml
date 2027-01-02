@@ -6,6 +6,7 @@ on:
     branches: [ "qbittorrent-nyaasi-anilist" ]
     paths:
       - ".github/workflows/qbt_nyaa_1000p_anilist_audit.yml"
+      - "tools/audit_live_nyaa_1000p_anilist_full.py"
   workflow_dispatch:
     inputs:
       target_pages:
@@ -42,7 +43,7 @@ jobs:
           NYAA_TARGET_PAGES: ${{ inputs.target_pages || '1000' }}
           AUDIT_REPORT_PATH: ${{ github.workspace }}\live_1000p_anilist_full_audit.json
         run: |
-          python apps/qbittorrent-nyaasi-anilist/scripts/audit_live_nyaa_1000p_anilist_full.py
+          python tools/audit_live_nyaa_1000p_anilist_full.py
 
       - name: Upload Live 1,000-Page Audit Report Artifact
         if: always()
