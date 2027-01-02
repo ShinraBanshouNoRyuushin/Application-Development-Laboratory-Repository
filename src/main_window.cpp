@@ -541,8 +541,7 @@ void HoverMiniViewer::update_fetch_error(const QString& err_text) {
     text_preview_->setVisible(false);
     meta_card_lbl_->setVisible(false);
     image_lbl_->setPixmap(QPixmap());
-    image_lbl_->setText(QString("Preview unavailable:
-%1").arg(err_text));
+    image_lbl_->setText(QString("Preview unavailable:\n%1").arg(err_text));
 }
 
 void HoverMiniViewer::render_content(const SyncedFileRow& row,
@@ -591,13 +590,12 @@ void HoverMiniViewer::render_content(const SyncedFileRow& row,
             image_lbl_->setText("Loading image preview from Google Drive...");
         } else {
             image_lbl_->setPixmap(QPixmap());
-            image_lbl_->setText("Image not cached locally.
-Authorize Google Drive or double-click to fetch.");
+            image_lbl_->setText("Image not cached locally.\nAuthorize Google Drive or double-click to fetch.");
         }
     } else if (is_previewable_text_file(row.file_name, row.mime_type) && has_local) {
         text_preview_->setVisible(true);
         std::ifstream tf(local_file, std::ios::binary);
-        std::string buf(4096, ' ');
+        std::string buf(4096, '\0');
         tf.read(buf.data(), static_cast<std::streamsize>(buf.size()));
         buf.resize(static_cast<size_t>(tf.gcount()));
         text_preview_->setPlainText(QString::fromUtf8(buf.c_str(), static_cast<int>(buf.size())));
