@@ -2586,8 +2586,16 @@ def _extract_torrent_surfaces(torrent_name):
     _add_seg(core_head_norm)
     for part in re.split(r'\s*(?:/|\|)\s*', head_raw):
         _add_seg(_normalize_title_text(part))
+    _paren_meta_re = re.compile(
+        r'(?:\s*,\s*(?:multi[-\s]?subs?|multi[-\s]?audio|dual[-\s]?audio|eng[-\s]?sub(?:s)?|uncensored|weekly|batch|bd|web(?:rip|-dl)?|raw|subbed|dubbed))+$',
+        re.IGNORECASE,
+    )
     for pm in _PAREN_SEGMENT_RE.finditer(core_raw):
-        _add_seg(_normalize_title_text(pm.group(1)))
+        raw_p = pm.group(1).strip()
+        _add_seg(_normalize_title_text(raw_p))
+        cleaned_p = _paren_meta_re.sub("", raw_p).strip()
+        if cleaned_p and cleaned_p != raw_p:
+            _add_seg(_normalize_title_text(cleaned_p))
 
     return core_head_norm, core_norm, full_norm, segments
 
@@ -2962,6 +2970,7 @@ class AniListTitleMatcher(object):
         self._fuzzy_cjk = []
         self._variant_meta = {}
         self._variant_entries = {}
+        self._subtitled_variants = set()
 
         def _merge_seasons(store, key, seasons):
             if key not in store:
@@ -3033,6 +3042,12 @@ class AniListTitleMatcher(object):
                         else:
                             is_new = variant not in self._latin_terms
                             _merge_seasons(self._latin_terms, variant, eff_seasons)
+                            if (
+                                (":" in raw or "：" in raw or "~" in raw or "～" in raw or "・" in raw)
+                                and (len(variant.split()) >= 4 or len(variant) >= 20)
+                                and (eff_seasons is None or eff_seasons == {1})
+                            ):
+                                self._subtitled_variants.add(variant)
                             if is_new:
                                 self._fuzzy_latin.append(variant)
                             compact = variant.replace(" ", "")
@@ -3230,8 +3245,9 @@ class AniListTitleMatcher(object):
         if core_head_norm in self._cjk_short and self._season_compatible(torrent_season, self._cjk_short[core_head_norm]):
             return 100.0, self._format_label(core_head_norm, torrent_season=torrent_season, torrent_part=torrent_part)
         for padded, variant, seasons in self._latin_terms_list:
-            if (padded in core_pad or padded in full_pad) and self._season_compatible(torrent_season, seasons):
-                return 100.0, self._format_label(variant, torrent_season=torrent_season, torrent_part=torrent_part)
+            if padded in core_pad or padded in full_pad:
+                if self._season_compatible(torrent_season, seasons) or (variant in self._subtitled_variants):
+                    return 100.0, self._format_label(variant, torrent_season=torrent_season, torrent_part=torrent_part)
         for seg in segments:
             if seg in self._latin_short and self._season_compatible(torrent_season, self._latin_short[seg]):
                 return 100.0, self._format_label(seg, "exact-word", torrent_season=torrent_season, torrent_part=torrent_part)
@@ -3335,6 +3351,52 @@ class AniListTitleMatcher(object):
             if matched_variants and matched_by_season and all(len(owners) == 1 for owners in matched_by_season.values()):
                 return 100.0, self._format_label(
                     matched_variants[0], "head-prefix", torrent_season=torrent_season, torrent_part=torrent_part
+                )
+
+        # 5. v4.8.1: Safe unique-owner contiguous-phrase match for hyper-abbreviated seasonal LN titles
+        #    (e.g. "[SubsPlease] Tensei Elf - 01" -> "Majutsu wo Kiwamete Tabi ni Deta Tensei Elf, ...")
+        _abbrev_generic = {
+            "the", "and", "for", "with", "from", "into", "that", "this", "your", "our", "his", "her",
+            "world", "story", "magic", "school", "academy", "season", "episode", "movie", "special",
+            "part", "cour", "series", "complete", "collection", "anime", "ova", "ona", "new", "life",
+            "love", "girl", "girls", "boy", "boys", "hero", "king", "queen", "prince", "princess",
+            "knight", "sword", "dragon", "demon", "saint", "witch", "isekai", "another", "other",
+            "strongest", "weakest", "slow", "high", "dark", "black", "white", "blue", "red", "star",
+        }
+        for seg in segments:
+            if not seg or _has_cjk(seg):
+                continue
+            seg_words = seg.split()
+            if len(seg_words) < 2 or len(seg) < 10:
+                continue
+            _particles = {"to", "ni", "no", "wa", "ga", "wo", "de", "na", "la", "le", "of", "in", "on", "at", "by", "or", "a", "an", "the"}
+            if len(seg_words) == 2 and any(w in _particles or w in _abbrev_generic or len(w) < 3 for w in seg_words):
+                continue
+            if not any(len(w) >= 4 and w not in _abbrev_generic and w not in _particles for w in seg_words):
+                continue
+            seg_pad = " " + seg + " "
+            phrase_variants = []
+            phrase_by_season = {}
+            for padded, lvar, lseasons in self._latin_terms_list:
+                if len(lvar.split()) < 6 or len(lvar) < len(seg) + 10:
+                    continue
+                if seg_pad in padded:
+                    if not self._season_compatible(torrent_season, lseasons):
+                        continue
+                    phrase_variants.append(lvar)
+                    v_entries = self._variant_entries.get(lvar) or []
+                    if v_entries:
+                        for _es, _ep, _er, mtag in v_entries:
+                            if not self._season_compatible(torrent_season, _es):
+                                continue
+                            for sb in (_es if _es is not None else {1}):
+                                phrase_by_season.setdefault(sb, set()).add(mtag)
+                    else:
+                        for sb in (lseasons if lseasons is not None else {1}):
+                            phrase_by_season.setdefault(sb, set()).add(lvar)
+            if phrase_variants and phrase_by_season and all(len(owners) == 1 for owners in phrase_by_season.values()):
+                return 100.0, self._format_label(
+                    phrase_variants[0], "abbrev-phrase", torrent_season=torrent_season, torrent_part=torrent_part
                 )
 
         return best_pct, best_term
