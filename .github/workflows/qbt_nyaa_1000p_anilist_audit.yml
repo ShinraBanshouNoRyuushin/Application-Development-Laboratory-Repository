@@ -2,6 +2,10 @@ name: '🧲 "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Reposito
 run-name: '🧲 "ShinraBanshouNoRyuushin/Application-Development-Laboratory-Repository" -- [qbittorrent-nyaasi-anilist] Live 1000-Page Nyaa.si x Entire AniList DB Audit (${{ github.ref_name }} @ ${{ github.sha }})'
 
 on:
+  push:
+    branches: [ "qbittorrent-nyaasi-anilist" ]
+    paths:
+      - ".github/workflows/qbt_nyaa_1000p_anilist_audit.yml"
   workflow_dispatch:
     inputs:
       target_pages:
