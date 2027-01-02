@@ -82,7 +82,7 @@ def fetch_entire_anilist_db():
             "episodes": item.get("episodes") or 12,
             "romaji": title,
             "english": syns[0] if syns else "",
-            "synonyms": syns[1:8],
+            "synonyms": syns[1:],
             "all_titles": [title] + syns,
         }
     offline_count = len(by_id)
@@ -99,6 +99,12 @@ def fetch_entire_anilist_db():
           episodes
           title { romaji english native userPreferred }
           synonyms
+          relations {
+            edges {
+              relationType
+              node { id type title { romaji english } }
+            }
+          }
         }
       }
     }
@@ -128,21 +134,34 @@ def fetch_entire_anilist_db():
                 all_t = list(dict.fromkeys([x for x in [romaji, english, native, upref] + syns if x]))
                 if not all_t:
                     continue
-                if mid in by_id:
+                prev = by_id.get(mid)
+                if prev is not None:
                     gql_updated += 1
+                    merged_syns = list(dict.fromkeys(syns + list(prev.get("synonyms") or ())))
+                    merged_all = list(dict.fromkeys(all_t + list(prev.get("all_titles") or ())))
                 else:
                     gql_added += 1
+                    merged_syns = syns
+                    merged_all = all_t
+                rels = []
+                for edge in ((m.get("relations") or {}).get("edges") or []):
+                    rtype = edge.get("relationType")
+                    node = edge.get("node") or {}
+                    if rtype in ("PREQUEL", "SEQUEL") and node.get("type") == "ANIME" and node.get("id"):
+                        nt = node.get("title") or {}
+                        rels.append({"type": rtype, "id": int(node["id"]), "romaji": nt.get("romaji") or "", "english": nt.get("english") or ""})
                 by_id[mid] = {
                     "id": mid,
                     "status": "CURRENT",
                     "progress": 0,
-                    "episodes": m.get("episodes") or 12,
+                    "episodes": m.get("episodes") or (prev.get("episodes") if prev else 12) or 12,
                     "romaji": romaji or upref,
                     "english": english,
                     "native": native,
                     "userPreferred": upref,
-                    "synonyms": syns,
-                    "all_titles": all_t,
+                    "synonyms": merged_syns,
+                    "all_titles": merged_all,
+                    "relations": rels,
                 }
             if not (pg.get("pageInfo") or {}).get("hasNextPage"):
                 break
