@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -135,8 +136,9 @@ private:
     std::filesystem::path txlog_path_;
     std::filesystem::path snapshots_dir_;
     std::filesystem::path quarantine_dir_;
+    std::string db_key_;
     int max_snapshots_;
-    mutable std::recursive_mutex mu_;
+    std::shared_ptr<std::recursive_mutex> mu_;
 };
 
 } // namespace wvs

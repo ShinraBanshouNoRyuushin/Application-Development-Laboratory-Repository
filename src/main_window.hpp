@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -20,6 +21,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMainWindow>
+#include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSpinBox>
@@ -40,7 +42,7 @@
 namespace wvs {
 
 inline constexpr const char* kAppName = "WhatsApp Vault Studio";
-inline constexpr const char* kAppVersion = "3.4.0-cpp23";
+inline constexpr const char* kAppVersion = "3.5.0-cpp23";
 
 const char* dark_stylesheet();
 QString format_bytes_q(std::int64_t bytes);
@@ -63,6 +65,35 @@ public:
                      const QString& file_name,
                      const QString& full_value,
                      QWidget* parent = nullptr);
+};
+
+class HoverMiniViewer : public QFrame {
+    Q_OBJECT
+public:
+    explicit HoverMiniViewer(QWidget* parent = nullptr);
+    void set_dimensions(int width_px, int height_px);
+    void show_for_row(const SyncedFileRow& row,
+                      const std::filesystem::path& local_file,
+                      bool fetching_remote,
+                      const QPoint& global_pos);
+    void update_loaded_file(const SyncedFileRow& row, const std::filesystem::path& local_file);
+    void update_fetch_error(const QString& err_text);
+    const std::string& current_file_key() const { return current_file_key_; }
+
+private:
+    void render_content(const SyncedFileRow& row, const std::filesystem::path& local_file, bool fetching_remote);
+    void position_near(const QPoint& global_pos);
+
+    std::string current_file_key_;
+    int viewer_width_ = 360;
+    int viewer_height_ = 320;
+    QLabel* badge_lbl_ = nullptr;
+    QLabel* title_lbl_ = nullptr;
+    QLabel* size_lbl_ = nullptr;
+    QLabel* image_lbl_ = nullptr;
+    QPlainTextEdit* text_preview_ = nullptr;
+    QLabel* meta_card_lbl_ = nullptr;
+    QLabel* footer_lbl_ = nullptr;
 };
 
 class DriveFolderPickerDialog : public QDialog {
@@ -98,7 +129,10 @@ struct ExplorerView {
     QSplitter* splitter = nullptr;
     std::vector<std::pair<std::string, int>> buckets;
     std::vector<SyncedFileRow> rows;
+    std::set<std::string> checked_keys;
+    int anchor_row = -1;
     bool restoring_layout = false;
+    bool updating_checks = false;
 };
 
 class MainWindow : public QMainWindow {
@@ -110,17 +144,33 @@ public:
     QTabWidget* tabs() const { return tabs_; }
     QSpinBox* interval_spin() const { return sp_interval_; }
     QSpinBox* workers_spin() const { return sp_workers_; }
+    QSpinBox* hover_delay_spin() const { return sp_hover_delay_; }
+    QSpinBox* hover_width_spin() const { return sp_hover_width_; }
+    QSpinBox* hover_height_spin() const { return sp_hover_height_; }
+    QCheckBox* hover_enabled_check() const { return chk_hover_preview_enabled_; }
+    QLineEdit* download_dir_edit() const { return ed_download_dir_; }
+    QCheckBox* download_subfolders_check() const { return chk_download_subfolders_; }
     QComboBox* log_level_combo() const { return cmb_log_level_; }
     QTableWidget* explorer_table() const { return explorer_view_.table; }
     QTableWidget* pending_table() const { return pending_view_.table; }
     QCheckBox* close_to_tray_check() const { return chk_close_to_tray_; }
     QCheckBox* auto_sync_check() const { return chk_auto_sync_; }
     QPushButton* sync_badge_button() const { return sync_badge_; }
+    QPushButton* download_button() const { return download_btn_; }
+    HoverMiniViewer* hover_viewer() const { return hover_viewer_; }
     const nlohmann::json& current_config() const { return cfg_; }
     void save_ui_state_now();
     std::unique_ptr<CellDetailDialog> create_cell_detail_dialog(QTableWidget* table, int row_idx, int col_idx);
     void close_logger();
     const std::filesystem::path& session_log_path() const { return session_log_path_; }
+
+    // Programmatic verification helpers (used by --self-test)
+    void apply_explorer_selection_click(bool pending_tab, int row_idx, Qt::KeyboardModifiers mods, bool direct_checkbox = false);
+    void select_all_in_view(bool pending_tab);
+    void clear_selection_in_view(bool pending_tab);
+    int checked_count_in_view(bool pending_tab) const;
+    void trigger_hover_preview_now(bool pending_tab, int row_idx, const QPoint& global_pos);
+    void hide_hover_preview();
 
 signals:
     void log_emitted(const QString& level, const QString& msg);
@@ -133,11 +183,16 @@ signals:
     void auth_failed_emitted(const QString& err);
     void preview_ready_emitted(const QString& drive_file_id, const QString& path);
     void preview_failed_emitted(const QString& drive_file_id, const QString& err);
+    void hover_preview_ready_emitted(std::uint64_t generation, const QString& file_key, const QString& path);
+    void hover_preview_failed_emitted(std::uint64_t generation, const QString& file_key, const QString& err);
+    void download_progress_emitted(int done, int total, const QString& file_name);
+    void download_finished_emitted(int saved, int failed, const QString& target_dir);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void moveEvent(QMoveEvent* event) override;
+    bool eventFilter(QObject* obj, QEvent* event) override;
 
 private:
     void build_ui();
@@ -161,9 +216,23 @@ private:
     void update_cloud_badge();
     void refresh_dashboard_stats();
 
+    ExplorerView* active_explorer_view();
+    const ExplorerView* active_explorer_view() const;
+    ExplorerView* view_for_table_or_viewport(QObject* obj);
+    const SyncedFileRow* row_data_for_table_row(const ExplorerView& view, int row_idx) const;
     void apply_view_layout(ExplorerView& view);
     void save_view_layout(ExplorerView& view, bool write_disk = true);
     void renumber_serial_column(QTableWidget* table);
+    void sync_table_check_visuals(ExplorerView& view);
+    void handle_explorer_selection_click(ExplorerView& view, int row_idx, Qt::KeyboardModifiers mods, bool direct_checkbox);
+    void select_all_rows(ExplorerView& view);
+    void clear_checked_rows(ExplorerView& view);
+    void update_download_button();
+    void start_selected_download();
+
+    void show_hover_preview_for_row(ExplorerView& view, int row_idx, const QPoint& global_pos);
+    void cancel_hover_preview();
+
     void refresh_view(ExplorerView& view);
     void refresh_all_explorers();
     void filter_view_bucket_list(ExplorerView& view);
@@ -183,6 +252,7 @@ private:
     void import_client_secret_json();
     void import_config_json();
     void browse_local_cache();
+    void browse_download_dir();
     void browse_drive_folder();
     void authorize_gdrive();
     void disconnect_gdrive();
@@ -198,8 +268,10 @@ private:
     bool ui_initialized_ = false;
     std::atomic<bool> stop_flag_{false};
     std::atomic<bool> worker_running_{false};
+    std::atomic<bool> download_running_{false};
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::filesystem::path session_log_path_;
-    std::unique_ptr<TraceLogger> logger_;
+    std::shared_ptr<TraceLogger> logger_;
     QIcon app_icon_;
     bool really_quit_ = false;
     bool tray_notice_shown_ = false;
@@ -213,9 +285,20 @@ private:
     QTableWidget* pending_click_table_ = nullptr;
     int pending_click_row_ = -1;
     int pending_click_col_ = -1;
+    bool suppress_next_cell_click_ = false;
     std::mutex preview_mu_;
     std::set<std::string> inflight_previews_;
 
+    // Hover Mini-Viewer state
+    HoverMiniViewer* hover_viewer_ = nullptr;
+    QTimer* hover_timer_ = nullptr;
+    ExplorerView* hover_view_ = nullptr;
+    int hover_row_ = -1;
+    std::string hover_file_key_;
+    QPoint hover_global_pos_;
+    std::uint64_t hover_generation_ = 0;
+
+    QPushButton* download_btn_ = nullptr;
     QPushButton* sync_badge_ = nullptr;
     QLabel* cloud_badge_ = nullptr;
     QTabWidget* tabs_ = nullptr;
@@ -257,6 +340,12 @@ private:
     QLineEdit* ed_cache_dir_ = nullptr;
     QLineEdit* ed_key_hex_ = nullptr;
     QLabel* key_valid_lbl_ = nullptr;
+    QCheckBox* chk_hover_preview_enabled_ = nullptr;
+    QSpinBox* sp_hover_delay_ = nullptr;
+    QSpinBox* sp_hover_width_ = nullptr;
+    QSpinBox* sp_hover_height_ = nullptr;
+    QLineEdit* ed_download_dir_ = nullptr;
+    QCheckBox* chk_download_subfolders_ = nullptr;
     QCheckBox* chk_media_ = nullptr;
     QCheckBox* chk_dbs_ = nullptr;
     QCheckBox* chk_wa_ = nullptr;

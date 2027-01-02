@@ -9,6 +9,9 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <openssl/evp.h>
 #include <zlib.h>
@@ -16,6 +19,53 @@
 namespace wvs {
 
 namespace {
+
+std::mutex& db_registry_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<std::string, std::shared_ptr<std::recursive_mutex>>& db_mutex_map() {
+    static std::unordered_map<std::string, std::shared_ptr<std::recursive_mutex>> mp;
+    return mp;
+}
+
+std::unordered_set<std::string>& db_initialized_set() {
+    static std::unordered_set<std::string> s;
+    return s;
+}
+
+std::string normalize_db_key(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto norm = std::filesystem::weakly_canonical(p, ec);
+    if (ec) norm = p.lexically_normal();
+    std::string s = norm.string();
+#ifdef _WIN32
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+#endif
+    return s;
+}
+
+std::shared_ptr<std::recursive_mutex> get_shared_db_mutex(const std::string& key) {
+    std::lock_guard<std::mutex> lk(db_registry_mutex());
+    auto& mp = db_mutex_map();
+    auto it = mp.find(key);
+    if (it != mp.end()) return it->second;
+    auto mu = std::make_shared<std::recursive_mutex>();
+    mp.emplace(key, mu);
+    return mu;
+}
+
+bool is_db_initialized(const std::string& key) {
+    std::lock_guard<std::mutex> lk(db_registry_mutex());
+    return db_initialized_set().contains(key);
+}
+
+void mark_db_initialized(const std::string& key, bool initialized) {
+    std::lock_guard<std::mutex> lk(db_registry_mutex());
+    if (initialized) db_initialized_set().insert(key);
+    else db_initialized_set().erase(key);
+}
 
 std::string utc_now_iso() {
     const auto now = std::chrono::system_clock::now();
@@ -145,13 +195,39 @@ SyncedFileRow row_from_stmt(sqlite3_stmt* st) {
 }
 
 void exec_sql(sqlite3* conn, const char* sql) {
-    char* err = nullptr;
-    if (sqlite3_exec(conn, sql, nullptr, nullptr, &err) != SQLITE_OK) {
+    for (int attempt = 0; attempt < 12; ++attempt) {
+        char* err = nullptr;
+        const int rc = sqlite3_exec(conn, sql, nullptr, nullptr, &err);
+        if (rc == SQLITE_OK) return;
         std::string msg = err ? err : sqlite3_errmsg(conn);
         if (err) sqlite3_free(err);
+        if ((rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && attempt < 11) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40 * (attempt + 1)));
+            continue;
+        }
         throw std::runtime_error("SQLite error: " + msg);
     }
 }
+
+struct SqliteTxGuard {
+    sqlite3* conn = nullptr;
+    bool active = false;
+    explicit SqliteTxGuard(sqlite3* c) : conn(c) {
+        exec_sql(conn, "BEGIN IMMEDIATE;");
+        active = true;
+    }
+    void commit() {
+        if (active) {
+            exec_sql(conn, "COMMIT;");
+            active = false;
+        }
+    }
+    ~SqliteTxGuard() {
+        if (active && conn) {
+            sqlite3_exec(conn, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+    }
+};
 
 constexpr const char* kPendingWhereClause =
     "(chat_name IS NULL OR chat_name = '' OR chat_name = '_Pending_Next_Backup' "
@@ -380,7 +456,9 @@ ProtectedDatabase::ProtectedDatabase(const std::filesystem::path& state_dir,
       txlog_path_(state_dir_ / (std::filesystem::path(db_name).stem().string() + ".txlog.jsonl")),
       snapshots_dir_(state_dir_ / "_snapshots"),
       quarantine_dir_(state_dir_ / "_quarantine"),
-      max_snapshots_(std::max(2, max_snapshots)) {
+      db_key_(normalize_db_key(db_path_)),
+      max_snapshots_(std::max(2, max_snapshots)),
+      mu_(get_shared_db_mutex(db_key_)) {
     std::filesystem::create_directories(state_dir_);
     std::filesystem::create_directories(snapshots_dir_);
     std::filesystem::create_directories(quarantine_dir_);
@@ -405,23 +483,30 @@ sqlite3* ProtectedDatabase::open_connection(bool run_schema) const {
 }
 
 void ProtectedDatabase::ensure_healthy_on_init() {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::error_code ec;
-    if (!std::filesystem::exists(db_path_, ec)) {
+    const bool exists = std::filesystem::exists(db_path_, ec);
+    if (exists && is_db_initialized(db_key_)) {
+        return; // Already integrity-checked and schema-migrated in this process
+    }
+    if (!exists) {
         sqlite3* conn = open_connection(true);
         if (std::filesystem::exists(txlog_path_, ec)) {
             replay_txlog(conn);
         }
         sqlite3_close(conn);
         create_verified_snapshot();
+        mark_db_initialized(db_key_, true);
         return;
     }
     auto [ok, _] = check_sqlite_integrity(db_path_);
     if (ok) {
         sqlite3* conn = open_connection(true);
         sqlite3_close(conn);
+        mark_db_initialized(db_key_, true);
     } else {
-        verify_and_heal();
+        const auto heal = verify_and_heal();
+        if (heal.healthy) mark_db_initialized(db_key_, true);
     }
 }
 
@@ -450,7 +535,7 @@ int ProtectedDatabase::replay_txlog(sqlite3* conn) {
     std::ifstream f(txlog_path_);
     std::string line;
     int applied = 0;
-    exec_sql(conn, "BEGIN TRANSACTION;");
+    SqliteTxGuard tx(conn);
     while (std::getline(f, line)) {
         if (line.empty()) continue;
         const auto sep = line.find('|');
@@ -504,7 +589,7 @@ int ProtectedDatabase::replay_txlog(sqlite3* conn) {
         } catch (...) {
         }
     }
-    exec_sql(conn, "COMMIT;");
+    tx.commit();
     return applied;
 }
 
@@ -602,53 +687,70 @@ void ProtectedDatabase::apply_upsert_contact_lid(sqlite3* conn, const ContactLid
 }
 
 void ProtectedDatabase::upsert_synced_file(const SyncedFileRow& row) {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     append_tx("upsert_synced_file", row_to_json(row));
     sqlite3* conn = open_connection();
-    apply_upsert_synced_file(conn, row);
+    try {
+        SqliteTxGuard tx(conn);
+        apply_upsert_synced_file(conn, row);
+        tx.commit();
+    } catch (...) {
+        sqlite3_close(conn);
+        throw;
+    }
     sqlite3_close(conn);
 }
 
 void ProtectedDatabase::upsert_synced_files_batch(const std::vector<SyncedFileRow>& rows) {
     if (rows.empty()) return;
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::vector<std::pair<std::string, nlohmann::json>> tx_entries;
     tx_entries.reserve(rows.size());
     for (const auto& r : rows) tx_entries.emplace_back("upsert_synced_file", row_to_json(r));
     append_tx_batch(tx_entries);
     sqlite3* conn = open_connection();
-    exec_sql(conn, "BEGIN TRANSACTION;");
-    for (const auto& r : rows) apply_upsert_synced_file(conn, r);
-    exec_sql(conn, "COMMIT;");
+    try {
+        SqliteTxGuard tx(conn);
+        for (const auto& r : rows) apply_upsert_synced_file(conn, r);
+        tx.commit();
+    } catch (...) {
+        sqlite3_close(conn);
+        throw;
+    }
     sqlite3_close(conn);
 }
 
 int ProtectedDatabase::prune_stale_rows(const std::set<std::string>& valid_keys) {
     if (valid_keys.empty()) return 0;
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     sqlite3* conn = open_connection();
     std::vector<std::string> to_delete;
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(conn, "SELECT file_key FROM synced_files;", -1, &st, nullptr) == SQLITE_OK) {
-        while (sqlite3_step(st) == SQLITE_ROW) {
-            const unsigned char* p = sqlite3_column_text(st, 0);
-            const std::string k = p ? std::string(reinterpret_cast<const char*>(p)) : std::string{};
-            if (!valid_keys.contains(k)) to_delete.push_back(k);
-        }
-        sqlite3_finalize(st);
-    }
-    if (!to_delete.empty()) {
-        exec_sql(conn, "BEGIN TRANSACTION;");
-        sqlite3_stmt* del = nullptr;
-        if (sqlite3_prepare_v2(conn, "DELETE FROM synced_files WHERE file_key = ?;", -1, &del, nullptr) == SQLITE_OK) {
-            for (const auto& k : to_delete) {
-                sqlite3_reset(del);
-                sqlite3_bind_text(del, 1, k.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_step(del);
+    try {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(conn, "SELECT file_key FROM synced_files;", -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char* p = sqlite3_column_text(st, 0);
+                const std::string k = p ? std::string(reinterpret_cast<const char*>(p)) : std::string{};
+                if (!valid_keys.contains(k)) to_delete.push_back(k);
             }
-            sqlite3_finalize(del);
+            sqlite3_finalize(st);
         }
-        exec_sql(conn, "COMMIT;");
+        if (!to_delete.empty()) {
+            SqliteTxGuard tx(conn);
+            sqlite3_stmt* del = nullptr;
+            if (sqlite3_prepare_v2(conn, "DELETE FROM synced_files WHERE file_key = ?;", -1, &del, nullptr) == SQLITE_OK) {
+                for (const auto& k : to_delete) {
+                    sqlite3_reset(del);
+                    sqlite3_bind_text(del, 1, k.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_step(del);
+                }
+                sqlite3_finalize(del);
+            }
+            tx.commit();
+        }
+    } catch (...) {
+        sqlite3_close(conn);
+        throw;
     }
     sqlite3_close(conn);
     return static_cast<int>(to_delete.size());
@@ -660,7 +762,7 @@ void ProtectedDatabase::upsert_pulled_remote(const PulledRemoteRow& row) {
 
 void ProtectedDatabase::upsert_pulled_remotes_batch(const std::vector<PulledRemoteRow>& rows) {
     if (rows.empty()) return;
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::vector<std::pair<std::string, nlohmann::json>> tx_entries;
     tx_entries.reserve(rows.size());
     for (const auto& row : rows) {
@@ -675,9 +777,14 @@ void ProtectedDatabase::upsert_pulled_remotes_batch(const std::vector<PulledRemo
     }
     append_tx_batch(tx_entries);
     sqlite3* conn = open_connection();
-    exec_sql(conn, "BEGIN TRANSACTION;");
-    for (const auto& row : rows) apply_upsert_pulled_remote(conn, row);
-    exec_sql(conn, "COMMIT;");
+    try {
+        SqliteTxGuard tx(conn);
+        for (const auto& row : rows) apply_upsert_pulled_remote(conn, row);
+        tx.commit();
+    } catch (...) {
+        sqlite3_close(conn);
+        throw;
+    }
     sqlite3_close(conn);
 }
 
@@ -687,7 +794,7 @@ void ProtectedDatabase::upsert_contact_lid(const ContactLidRow& row) {
 
 void ProtectedDatabase::upsert_contacts_lid_batch(const std::vector<ContactLidRow>& rows) {
     if (rows.empty()) return;
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::vector<std::pair<std::string, nlohmann::json>> tx_entries;
     tx_entries.reserve(rows.size());
     for (const auto& row : rows) {
@@ -702,29 +809,42 @@ void ProtectedDatabase::upsert_contacts_lid_batch(const std::vector<ContactLidRo
     }
     append_tx_batch(tx_entries);
     sqlite3* conn = open_connection();
-    exec_sql(conn, "BEGIN TRANSACTION;");
-    for (const auto& row : rows) apply_upsert_contact_lid(conn, row);
-    exec_sql(conn, "COMMIT;");
+    try {
+        SqliteTxGuard tx(conn);
+        for (const auto& row : rows) apply_upsert_contact_lid(conn, row);
+        tx.commit();
+    } catch (...) {
+        sqlite3_close(conn);
+        throw;
+    }
     sqlite3_close(conn);
 }
 
 void ProtectedDatabase::set_meta(const std::string& key, const std::string& value) {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     append_tx("set_meta", {{"key", key}, {"value", value}});
     sqlite3* conn = open_connection();
-    sqlite3_stmt* st = nullptr;
-    sqlite3_prepare_v2(conn,
-                       "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
-                       -1, &st, nullptr);
-    sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, value.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(st);
-    sqlite3_finalize(st);
+    try {
+        SqliteTxGuard tx(conn);
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(conn,
+                               "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
+                               -1, &st, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, value.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(st);
+            sqlite3_finalize(st);
+        }
+        tx.commit();
+    } catch (...) {
+        sqlite3_close(conn);
+        throw;
+    }
     sqlite3_close(conn);
 }
 
 std::string ProtectedDatabase::get_meta(const std::string& key, const std::string& def) const {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     sqlite3* conn = open_connection();
     sqlite3_stmt* st = nullptr;
     std::string out = def;
@@ -738,7 +858,7 @@ std::string ProtectedDatabase::get_meta(const std::string& key, const std::strin
 }
 
 DbStats ProtectedDatabase::get_stats() const {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     DbStats s;
     sqlite3* conn = open_connection();
     sqlite3_stmt* st = nullptr;
@@ -771,7 +891,7 @@ DbStats ProtectedDatabase::get_stats() const {
 }
 
 std::vector<std::pair<std::string, int>> ProtectedDatabase::get_chat_counts() const {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::vector<std::pair<std::string, int>> out;
     sqlite3* conn = open_connection();
     sqlite3_stmt* st = nullptr;
@@ -789,7 +909,7 @@ std::vector<std::pair<std::string, int>> ProtectedDatabase::get_chat_counts() co
 }
 
 std::vector<std::pair<std::string, int>> ProtectedDatabase::get_pending_bucket_counts() const {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::vector<std::pair<std::string, int>> out;
     sqlite3* conn = open_connection();
     sqlite3_stmt* st = nullptr;
@@ -810,7 +930,7 @@ std::vector<std::pair<std::string, int>> ProtectedDatabase::get_pending_bucket_c
 
 std::vector<SyncedFileRow> ProtectedDatabase::query_explorer_files(const std::string& chat_name,
                                                                    const std::string& search_text) const {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::vector<SyncedFileRow> out;
     sqlite3* conn = open_connection();
     std::string sql =
@@ -855,7 +975,7 @@ std::vector<SyncedFileRow> ProtectedDatabase::query_explorer_files(const std::st
 
 std::vector<SyncedFileRow> ProtectedDatabase::query_pending_files(const std::string& bucket,
                                                                   const std::string& search_text) const {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::vector<SyncedFileRow> out;
     sqlite3* conn = open_connection();
     std::string sql =
@@ -894,7 +1014,7 @@ std::vector<SyncedFileRow> ProtectedDatabase::query_pending_drive_files() const 
 }
 
 std::map<std::string, std::pair<std::string, std::string>> ProtectedDatabase::query_existing_chat_states() const {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::map<std::string, std::pair<std::string, std::string>> out;
     sqlite3* conn = open_connection();
     sqlite3_stmt* st = nullptr;
@@ -910,35 +1030,42 @@ std::map<std::string, std::pair<std::string, std::string>> ProtectedDatabase::qu
 
 int ProtectedDatabase::update_chat_name_by_jid(const std::string& jid_or_bare, const std::string& new_chat_name) {
     if (jid_or_bare.empty() || new_chat_name.empty()) return 0;
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     const auto at = jid_or_bare.find('@');
     const std::string bare = (at != std::string::npos) ? jid_or_bare.substr(0, at) : jid_or_bare;
     const std::string full_s = bare + "@s.whatsapp.net";
     sqlite3* conn = open_connection();
-    sqlite3_stmt* st = nullptr;
     int changed = 0;
-    const char* sql =
-        "UPDATE synced_files SET chat_name = ?, updated_at = ? "
-        "WHERE chat_id = ? OR chat_id = ? OR chat_id = ? OR chat_name = ? OR chat_name = ?;";
-    if (sqlite3_prepare_v2(conn, sql, -1, &st, nullptr) == SQLITE_OK) {
-        const std::string now = utc_now_iso();
-        sqlite3_bind_text(st, 1, new_chat_name.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 3, jid_or_bare.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 4, bare.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 5, full_s.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 6, jid_or_bare.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 7, bare.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(st);
-        changed = sqlite3_changes(conn);
-        sqlite3_finalize(st);
+    try {
+        SqliteTxGuard tx(conn);
+        sqlite3_stmt* st = nullptr;
+        const char* sql =
+            "UPDATE synced_files SET chat_name = ?, updated_at = ? "
+            "WHERE chat_id = ? OR chat_id = ? OR chat_id = ? OR chat_name = ? OR chat_name = ?;";
+        if (sqlite3_prepare_v2(conn, sql, -1, &st, nullptr) == SQLITE_OK) {
+            const std::string now = utc_now_iso();
+            sqlite3_bind_text(st, 1, new_chat_name.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, jid_or_bare.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 4, bare.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 5, full_s.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 6, jid_or_bare.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 7, bare.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(st);
+            changed = sqlite3_changes(conn);
+            sqlite3_finalize(st);
+        }
+        tx.commit();
+    } catch (...) {
+        sqlite3_close(conn);
+        throw;
     }
     sqlite3_close(conn);
     return changed;
 }
 
 std::vector<std::pair<std::string, std::string>> ProtectedDatabase::query_pulled_remote_md5s() const {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::vector<std::pair<std::string, std::string>> out;
     sqlite3* conn = open_connection();
     sqlite3_stmt* st = nullptr;
@@ -953,7 +1080,7 @@ std::vector<std::pair<std::string, std::string>> ProtectedDatabase::query_pulled
 }
 
 std::vector<ContactLidRow> ProtectedDatabase::query_contacts_lid(const std::string& filter) const {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     std::vector<ContactLidRow> out;
     sqlite3* conn = open_connection();
     sqlite3_stmt* st = nullptr;
@@ -983,7 +1110,7 @@ std::vector<ContactLidRow> ProtectedDatabase::query_contacts_lid(const std::stri
 }
 
 std::filesystem::path ProtectedDatabase::create_verified_snapshot() {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     auto [ok, _] = check_sqlite_integrity(db_path_);
     if (!ok) return {};
 
@@ -992,14 +1119,26 @@ std::filesystem::path ProtectedDatabase::create_verified_snapshot() {
 
     sqlite3* src = nullptr;
     sqlite3* dst = nullptr;
-    if (sqlite3_open(db_path_.string().c_str(), &src) != SQLITE_OK) return {};
+    if (sqlite3_open(db_path_.string().c_str(), &src) != SQLITE_OK) {
+        if (src) sqlite3_close(src);
+        return {};
+    }
+    sqlite3_busy_timeout(src, 15000);
     if (sqlite3_open(tmp_path.string().c_str(), &dst) != SQLITE_OK) {
+        if (dst) sqlite3_close(dst);
         sqlite3_close(src);
         return {};
     }
+    sqlite3_busy_timeout(dst, 15000);
     sqlite3_backup* b = sqlite3_backup_init(dst, "main", src, "main");
     if (b) {
-        sqlite3_backup_step(b, -1);
+        int rc = SQLITE_OK;
+        do {
+            rc = sqlite3_backup_step(b, 256);
+            if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
+                sqlite3_sleep(50);
+            }
+        } while (rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED);
         sqlite3_backup_finish(b);
     }
     sqlite3_close(dst);
@@ -1032,16 +1171,18 @@ std::filesystem::path ProtectedDatabase::create_verified_snapshot() {
 }
 
 HealResult ProtectedDatabase::verify_and_heal() {
-    std::lock_guard<std::recursive_mutex> lock(mu_);
+    std::lock_guard<std::recursive_mutex> lock(*mu_);
     HealResult res;
     auto [ok, msg] = check_sqlite_integrity(db_path_);
     if (ok) {
         create_verified_snapshot();
+        mark_db_initialized(db_key_, true);
         res.healthy = true;
         res.healed = false;
         res.detail = "PRAGMA integrity_check = ok";
         return res;
     }
+    mark_db_initialized(db_key_, false);
     res.previous_error = msg;
     const std::string stamp = utc_stamp();
     std::error_code ec;
@@ -1080,7 +1221,10 @@ HealResult ProtectedDatabase::verify_and_heal() {
     auto [post_ok, post_msg] = check_sqlite_integrity(db_path_);
     res.healthy = post_ok;
     res.healed = post_ok;
-    if (post_ok) create_verified_snapshot();
+    if (post_ok) {
+        create_verified_snapshot();
+        mark_db_initialized(db_key_, true);
+    }
     res.detail = "Healed via " +
                  (res.restored_snapshot.empty() ? std::string("fresh rebuild") : ("snapshot " + res.restored_snapshot)) +
                  " + " + std::to_string(res.replayed_transactions) + " txlog entries (" + post_msg + ")";

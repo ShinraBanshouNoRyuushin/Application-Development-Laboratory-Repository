@@ -71,6 +71,7 @@ std::filesystem::path get_local_cache_dir(const nlohmann::json& cfg, const std::
 std::filesystem::path get_state_dir(const nlohmann::json& cfg, const std::filesystem::path& base_dir = {});
 std::filesystem::path get_staging_dir(const nlohmann::json& cfg, const std::filesystem::path& base_dir = {});
 std::filesystem::path get_preview_cache_dir(const nlohmann::json& cfg, const std::filesystem::path& base_dir = {});
+std::filesystem::path get_default_download_dir(const nlohmann::json& cfg, const std::filesystem::path& base_dir = {});
 std::filesystem::path get_gdrive_token_path(const nlohmann::json& cfg, const std::filesystem::path& base_dir = {});
 
 GDriveClient build_gdrive_client(const nlohmann::json& cfg, const std::filesystem::path& base_dir = {});
@@ -79,6 +80,13 @@ ProtectedDatabase get_protected_db(const nlohmann::json& cfg, const std::filesys
 std::string local_now_str();
 std::string sanitize_folder_name(const std::string& name);
 std::string detect_category(const std::string& rel_path, const std::string& file_name);
+std::string resolve_download_subfolder(const SyncedFileRow& row, bool create_subfolders);
+std::filesystem::path find_existing_local_or_cached_file(const nlohmann::json& cfg,
+                                                         const SyncedFileRow& row,
+                                                         const std::filesystem::path& base_dir = {});
+std::filesystem::path save_vault_file_to_downloads(const nlohmann::json& cfg,
+                                                   const SyncedFileRow& row,
+                                                   const std::filesystem::path& base_dir = {});
 
 std::map<std::string, std::string> load_wa_contacts_map(const std::filesystem::path& wa_db_path,
                                                         const nlohmann::json& custom_map);

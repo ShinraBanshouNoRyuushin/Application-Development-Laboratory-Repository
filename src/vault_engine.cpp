@@ -491,6 +491,12 @@ nlohmann::json default_config() {
         {"pending_column_widths", nlohmann::json::object()},
         {"pending_sort_column", "date_time"},
         {"pending_sort_order", "desc"},
+        {"hover_preview_enabled", true},
+        {"hover_preview_delay_ms", 450},
+        {"hover_preview_width", 360},
+        {"hover_preview_height", 320},
+        {"default_download_dir", ""},
+        {"download_create_subfolders", true},
     };
 }
 
@@ -1572,6 +1578,99 @@ std::filesystem::path download_drive_file_for_preview(const nlohmann::json& cfg,
     auto downloaded = client.download_file(drive_file_id, dest);
     downloaded.make_preferred();
     return downloaded;
+}
+
+std::filesystem::path get_default_download_dir(const nlohmann::json& cfg, const std::filesystem::path& base_dir) {
+    const std::filesystem::path anchor = base_dir.empty() ? get_app_base_dir() : base_dir;
+    std::string raw = cfg.value("default_download_dir", "");
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) raw.erase(raw.begin());
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) raw.pop_back();
+    std::filesystem::path root = raw.empty() ? (anchor / "saved_files") : std::filesystem::path(raw);
+    if (root.is_relative()) {
+        root = (anchor / root).lexically_normal();
+    }
+    root.make_preferred();
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    return root;
+}
+
+std::string resolve_download_subfolder(const SyncedFileRow& row, bool create_subfolders) {
+    if (!create_subfolders) return {};
+    if (is_pending_chat_name(row.chat_name)) return "Awaiting Backup";
+    if (!row.chat_name.empty()) {
+        return sanitize_folder_name(row.chat_name);
+    }
+    if (!row.chat_id.empty()) {
+        const auto at = row.chat_id.find('@');
+        const std::string bare = (at != std::string::npos) ? row.chat_id.substr(0, at) : row.chat_id;
+        if (!bare.empty()) return sanitize_folder_name(bare);
+    }
+    return "Awaiting Backup";
+}
+
+std::filesystem::path find_existing_local_or_cached_file(const nlohmann::json& cfg,
+                                                         const SyncedFileRow& row,
+                                                         const std::filesystem::path& base_dir) {
+    std::error_code ec;
+    if (!row.local_path.empty()) {
+        std::filesystem::path lp(row.local_path);
+        if (std::filesystem::exists(lp, ec) && std::filesystem::file_size(lp, ec) > 0) {
+            lp.make_preferred();
+            return lp;
+        }
+    }
+    if (!row.drive_file_id.empty()) {
+        const std::string safe_name = sanitize_folder_name(row.file_name.empty() ? (row.drive_file_id + ".bin") : row.file_name);
+        auto cached = get_preview_cache_dir(cfg, base_dir) /
+                      (row.drive_file_id.substr(0, std::min<size_t>(10, row.drive_file_id.size())) + "_" + safe_name);
+        if (std::filesystem::exists(cached, ec) && std::filesystem::file_size(cached, ec) > 0) {
+            cached.make_preferred();
+            return cached;
+        }
+    }
+    return {};
+}
+
+std::filesystem::path save_vault_file_to_downloads(const nlohmann::json& cfg,
+                                                   const SyncedFileRow& row,
+                                                   const std::filesystem::path& base_dir) {
+    std::filesystem::path target_dir = get_default_download_dir(cfg, base_dir);
+    const std::string sub = resolve_download_subfolder(row, cfg.value("download_create_subfolders", true));
+    if (!sub.empty()) {
+        target_dir /= sub;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(target_dir, ec);
+
+    const std::string fallback_name = row.drive_file_id.empty() ? "vault_file.bin" : (row.drive_file_id + ".bin");
+    const std::string safe_name = sanitize_folder_name(row.file_name.empty() ? fallback_name : row.file_name);
+    std::filesystem::path dest = target_dir / safe_name;
+    if (std::filesystem::exists(dest, ec)) {
+        const std::string stem = dest.stem().string();
+        const std::string ext = dest.extension().string();
+        for (int n = 1; n < 10000; ++n) {
+            auto candidate = target_dir / (stem + " (" + std::to_string(n) + ")" + ext);
+            if (!std::filesystem::exists(candidate, ec)) {
+                dest = std::move(candidate);
+                break;
+            }
+        }
+    }
+    dest.make_preferred();
+
+    const auto existing = find_existing_local_or_cached_file(cfg, row, base_dir);
+    if (!existing.empty()) {
+        std::filesystem::copy_file(existing, dest, std::filesystem::copy_options::overwrite_existing);
+        return dest;
+    }
+    if (!row.drive_file_id.empty()) {
+        GDriveClient client = build_gdrive_client(cfg, base_dir);
+        auto downloaded = client.download_file(row.drive_file_id, dest);
+        downloaded.make_preferred();
+        return downloaded;
+    }
+    throw std::runtime_error("No local file or Google Drive File ID available for: " + safe_name);
 }
 
 } // namespace wvs

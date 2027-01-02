@@ -18,16 +18,21 @@
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QEvent>
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QImageReader>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QMoveEvent>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QResizeEvent>
 #include <QScreen>
@@ -50,7 +55,7 @@ struct ColumnDef {
 };
 
 constexpr std::array<ColumnDef, 16> kExplorerColumns = {{
-    {"serial_number", "Serial number", 108, true},
+    {"serial_number", "Serial number", 124, true},
     {"file_name", "File Name", 240, false},
     {"chat_name", "Chat / Group", 175, false},
     {"category", "Category", 105, false},
@@ -279,6 +284,20 @@ QCheckBox::indicator:checked {
     background-color: #10b981;
     border-color: #34d399;
 }
+QTableWidget::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #475569;
+    background-color: #0b1222;
+}
+QTableWidget::indicator:hover {
+    border-color: #34d399;
+}
+QTableWidget::indicator:checked {
+    background-color: #10b981;
+    border-color: #34d399;
+}
 QScrollBar:vertical {
     background: #0b1222;
     width: 10px;
@@ -410,6 +429,226 @@ CellDetailDialog::CellDetailDialog(const QString& column_name,
     lay->addLayout(btn_row);
 }
 
+namespace {
+
+bool is_previewable_image_file(const std::string& file_name, const std::string& mime_type) {
+    std::string ext = std::filesystem::path(file_name).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" || ext == ".bmp" || ext == ".gif") {
+        return true;
+    }
+    return mime_type.rfind("image/", 0) == 0 && ext != ".was";
+}
+
+bool is_previewable_text_file(const std::string& file_name, const std::string& mime_type) {
+    std::string ext = std::filesystem::path(file_name).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".txt" || ext == ".log" || ext == ".csv" || ext == ".json" || ext == ".xml" ||
+        ext == ".md" || ext == ".vcf" || ext == ".ini" || ext == ".yaml" || ext == ".yml") {
+        return true;
+    }
+    return mime_type.rfind("text/", 0) == 0;
+}
+
+} // namespace
+
+HoverMiniViewer::HoverMiniViewer(QWidget* parent)
+    : QFrame(parent, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint) {
+    setAttribute(Qt::WA_ShowWithoutActivating, true);
+    setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    setObjectName("HoverMiniViewer");
+    setStyleSheet(
+        "QFrame#HoverMiniViewer { background-color: #0b1222; border: 1px solid #10b981; border-radius: 10px; }");
+
+    auto* lay = new QVBoxLayout(this);
+    lay->setContentsMargins(10, 10, 10, 10);
+    lay->setSpacing(8);
+
+    auto* hdr = new QHBoxLayout();
+    hdr->setSpacing(8);
+    badge_lbl_ = new QLabel("FILE", this);
+    badge_lbl_->setStyleSheet(
+        "background-color: #064e3b; color: #34d399; border: 1px solid #10b981; "
+        "border-radius: 8px; padding: 2px 8px; font-size: 11px; font-weight: 700;");
+    title_lbl_ = new QLabel("", this);
+    title_lbl_->setStyleSheet("color: #f8fafc; font-weight: 700; font-size: 12px;");
+    title_lbl_->setWordWrap(false);
+    size_lbl_ = new QLabel("", this);
+    size_lbl_->setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 600;");
+    hdr->addWidget(badge_lbl_);
+    hdr->addWidget(title_lbl_, 1);
+    hdr->addWidget(size_lbl_);
+    lay->addLayout(hdr);
+
+    image_lbl_ = new QLabel(this);
+    image_lbl_->setAlignment(Qt::AlignCenter);
+    image_lbl_->setStyleSheet(
+        "background-color: #070d1a; border: 1px solid #1e293b; border-radius: 6px; padding: 4px; color: #94a3b8;");
+    image_lbl_->setMinimumHeight(110);
+    lay->addWidget(image_lbl_, 1);
+
+    text_preview_ = new QPlainTextEdit(this);
+    text_preview_->setReadOnly(true);
+    text_preview_->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+    text_preview_->setStyleSheet(
+        "QPlainTextEdit { background-color: #070d1a; color: #e2e8f0; border: 1px solid #1e293b; "
+        "border-radius: 6px; padding: 6px; font-family: 'Consolas', 'Cascadia Mono', monospace; font-size: 11px; }");
+    text_preview_->setVisible(false);
+    lay->addWidget(text_preview_, 1);
+
+    meta_card_lbl_ = new QLabel(this);
+    meta_card_lbl_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    meta_card_lbl_->setWordWrap(true);
+    meta_card_lbl_->setStyleSheet(
+        "background-color: #070d1a; border: 1px solid #1e293b; border-radius: 6px; "
+        "padding: 10px; color: #cbd5e1; font-size: 12px;");
+    meta_card_lbl_->setVisible(false);
+    lay->addWidget(meta_card_lbl_, 1);
+
+    footer_lbl_ = new QLabel("", this);
+    footer_lbl_->setStyleSheet("color: #94a3b8; font-size: 11px;");
+    footer_lbl_->setWordWrap(true);
+    lay->addWidget(footer_lbl_);
+
+    set_dimensions(360, 320);
+}
+
+void HoverMiniViewer::set_dimensions(int width_px, int height_px) {
+    viewer_width_ = std::clamp(width_px, 220, 960);
+    viewer_height_ = std::clamp(height_px, 180, 820);
+    setFixedSize(viewer_width_, viewer_height_);
+}
+
+void HoverMiniViewer::show_for_row(const SyncedFileRow& row,
+                                   const std::filesystem::path& local_file,
+                                   bool fetching_remote,
+                                   const QPoint& global_pos) {
+    current_file_key_ = row.file_key;
+    render_content(row, local_file, fetching_remote);
+    position_near(global_pos);
+    show();
+    raise();
+}
+
+void HoverMiniViewer::update_loaded_file(const SyncedFileRow& row, const std::filesystem::path& local_file) {
+    if (row.file_key != current_file_key_ || !isVisible()) return;
+    render_content(row, local_file, false);
+}
+
+void HoverMiniViewer::update_fetch_error(const QString& err_text) {
+    if (!isVisible()) return;
+    image_lbl_->setVisible(true);
+    text_preview_->setVisible(false);
+    meta_card_lbl_->setVisible(false);
+    image_lbl_->setPixmap(QPixmap());
+    image_lbl_->setText(QString("Preview unavailable:
+%1").arg(err_text));
+}
+
+void HoverMiniViewer::render_content(const SyncedFileRow& row,
+                                     const std::filesystem::path& local_file,
+                                     bool fetching_remote) {
+    const QString cat = row.category.empty() ? QString("File") : QString::fromStdString(row.category);
+    badge_lbl_->setText(cat.toUpper());
+    const QFontMetrics fm(title_lbl_->font());
+    const QString full_name = QString::fromStdString(row.file_name);
+    title_lbl_->setText(fm.elidedText(full_name, Qt::ElideMiddle, std::max(100, viewer_width_ - 155)));
+    size_lbl_->setText(format_bytes_q(row.size_bytes));
+
+    QString footer = QString("Chat: %1  |  %2")
+                         .arg(QString::fromStdString(row.chat_name.empty() ? "_Pending_Next_Backup" : row.chat_name))
+                         .arg(QString::fromStdString(row.date_time.empty() ? "Unknown date" : row.date_time));
+
+    std::error_code ec;
+    const bool has_local = !local_file.empty() && std::filesystem::exists(local_file, ec) &&
+                           std::filesystem::file_size(local_file, ec) > 0;
+
+    image_lbl_->setVisible(false);
+    text_preview_->setVisible(false);
+    meta_card_lbl_->setVisible(false);
+
+    const int content_w = std::max(140, viewer_width_ - 32);
+    const int content_h = std::max(90, viewer_height_ - 96);
+
+    if (is_previewable_image_file(row.file_name, row.mime_type)) {
+        image_lbl_->setVisible(true);
+        if (has_local) {
+            QImageReader reader(QString::fromStdString(local_file.string()));
+            reader.setAutoTransform(true);
+            const QImage img = reader.read();
+            if (!img.isNull()) {
+                const QPixmap pm = QPixmap::fromImage(img).scaled(
+                    content_w, content_h, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                image_lbl_->setPixmap(pm);
+                image_lbl_->setText("");
+                footer += QString("  |  %1x%2 px").arg(img.width()).arg(img.height());
+            } else {
+                image_lbl_->setPixmap(QPixmap());
+                image_lbl_->setText("Image preview could not be decoded.");
+            }
+        } else if (fetching_remote) {
+            image_lbl_->setPixmap(QPixmap());
+            image_lbl_->setText("Loading image preview from Google Drive...");
+        } else {
+            image_lbl_->setPixmap(QPixmap());
+            image_lbl_->setText("Image not cached locally.
+Authorize Google Drive or double-click to fetch.");
+        }
+    } else if (is_previewable_text_file(row.file_name, row.mime_type) && has_local) {
+        text_preview_->setVisible(true);
+        std::ifstream tf(local_file, std::ios::binary);
+        std::string buf(4096, ' ');
+        tf.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        buf.resize(static_cast<size_t>(tf.gcount()));
+        text_preview_->setPlainText(QString::fromUtf8(buf.c_str(), static_cast<int>(buf.size())));
+    } else {
+        meta_card_lbl_->setVisible(true);
+        QStringList info;
+        info << QString("<b>File:</b> %1").arg(full_name.toHtmlEscaped());
+        if (!row.mime_type.empty()) {
+            info << QString("<b>MIME Type:</b> %1").arg(QString::fromStdString(row.mime_type).toHtmlEscaped());
+        }
+        info << QString("<b>Category:</b> %1  |  <b>Direction:</b> %2")
+                    .arg(cat.toHtmlEscaped(), QString::fromStdString(row.direction.empty() ? "Unknown" : row.direction).toHtmlEscaped());
+        if (row.width > 0 && row.height > 0) {
+            info << QString("<b>Resolution:</b> %1x%2").arg(row.width).arg(row.height);
+        }
+        if (row.duration_sec > 0) {
+            info << QString("<b>Duration:</b> %1 s").arg(row.duration_sec);
+        }
+        if (!row.synced_from_pending_at.empty()) {
+            info << QString("<b>Categorized At:</b> %1").arg(QString::fromStdString(row.synced_from_pending_at).toHtmlEscaped());
+        }
+        if (!row.caption.empty()) {
+            QString cap = QString::fromStdString(row.caption);
+            if (cap.size() > 180) cap = cap.left(177) + "...";
+            info << QString("<b>Caption:</b> %1").arg(cap.toHtmlEscaped());
+        }
+        info << (has_local ? "<span style='color:#34d399;'>Cached locally — double-click to open</span>"
+                           : "<span style='color:#38bdf8;'>Double-click to open locally or check to Download</span>");
+        meta_card_lbl_->setText(info.join("<br>"));
+    }
+    footer_lbl_->setText(footer);
+}
+
+void HoverMiniViewer::position_near(const QPoint& global_pos) {
+    QPoint target = global_pos + QPoint(22, 18);
+    QScreen* scr = QGuiApplication::screenAt(global_pos);
+    if (!scr) scr = QGuiApplication::primaryScreen();
+    if (scr) {
+        const QRect avail = scr->availableGeometry();
+        if (target.x() + viewer_width_ > avail.right() - 8) {
+            target.setX(global_pos.x() - viewer_width_ - 18);
+        }
+        if (target.y() + viewer_height_ > avail.bottom() - 8) {
+            target.setY(global_pos.y() - viewer_height_ - 18);
+        }
+        target.setX(std::clamp(target.x(), avail.left() + 8, std::max(avail.left() + 8, avail.right() - viewer_width_ - 8)));
+        target.setY(std::clamp(target.y(), avail.top() + 8, std::max(avail.top() + 8, avail.bottom() - viewer_height_ - 8)));
+    }
+    move(target);
+}
+
 DriveFolderPickerDialog::DriveFolderPickerDialog(const nlohmann::json& cfg, const QString& title, QWidget* parent)
     : QDialog(parent), cfg_(cfg), stack_({{"root", "My Drive"}}) {
     setWindowTitle(title);
@@ -488,8 +727,11 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
     const QString ts_tag = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
     session_log_path_ = logs_dir / ("wvs_" + ts_tag.toStdString() + ".log");
     const LogLevel init_lvl = parse_log_level(cfg_.value("log_level", "INFO"));
-    logger_ = std::make_unique<TraceLogger>(session_log_path_, [this](const std::string& lvl, const std::string& msg) {
-        emit log_emitted(QString::fromStdString(lvl), QString::fromStdString(msg));
+    auto alive = alive_;
+    logger_ = std::make_shared<TraceLogger>(session_log_path_, [this, alive](const std::string& lvl, const std::string& msg) {
+        if (alive && alive->load()) {
+            emit log_emitted(QString::fromStdString(lvl), QString::fromStdString(msg));
+        }
     }, init_lvl);
 
     ui_state_save_timer_ = new QTimer(this);
@@ -597,6 +839,59 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
         QMessageBox::warning(this, "Local Open Failed", err);
     }, Qt::QueuedConnection);
 
+    hover_viewer_ = new HoverMiniViewer(this);
+    hover_viewer_->set_dimensions(cfg_.value("hover_preview_width", 360),
+                                  cfg_.value("hover_preview_height", 320));
+    hover_timer_ = new QTimer(this);
+    hover_timer_->setSingleShot(true);
+    connect(hover_timer_, &QTimer::timeout, this, [this]() {
+        if (hover_view_ && hover_row_ >= 0) {
+            show_hover_preview_for_row(*hover_view_, hover_row_, hover_global_pos_);
+        }
+    });
+
+    connect(this, &MainWindow::hover_preview_ready_emitted, this,
+            [this](std::uint64_t gen, const QString& fk, const QString& path_str) {
+                if (!hover_viewer_ || gen != hover_generation_ || fk.toStdString() != hover_file_key_) return;
+                if (!hover_view_ || hover_row_ < 0) return;
+                if (const auto* r = row_data_for_table_row(*hover_view_, hover_row_)) {
+                    if (r->file_key == fk.toStdString()) {
+                        hover_viewer_->update_loaded_file(*r, std::filesystem::path(path_str.toStdString()));
+                    }
+                }
+            }, Qt::QueuedConnection);
+
+    connect(this, &MainWindow::hover_preview_failed_emitted, this,
+            [this](std::uint64_t gen, const QString& fk, const QString& err) {
+                if (!hover_viewer_ || gen != hover_generation_ || fk.toStdString() != hover_file_key_) return;
+                hover_viewer_->update_fetch_error(err);
+            }, Qt::QueuedConnection);
+
+    connect(this, &MainWindow::download_progress_emitted, this,
+            [this](int done, int total, const QString& fn) {
+                if (download_btn_) {
+                    download_btn_->setText(QString("Downloading %1/%2...").arg(done).arg(total));
+                }
+                if (status_lbl_) {
+                    status_lbl_->setText(QString("Saving (%1/%2): %3").arg(done).arg(total).arg(fn));
+                }
+            }, Qt::QueuedConnection);
+
+    connect(this, &MainWindow::download_finished_emitted, this,
+            [this](int saved, int failed, const QString& target_dir) {
+                download_running_ = false;
+                update_download_button();
+                const QString summary = QString("Saved %1 file(s) to %2%3")
+                                            .arg(saved)
+                                            .arg(QDir::toNativeSeparators(target_dir))
+                                            .arg(failed > 0 ? QString(" (%1 failed)").arg(failed) : QString());
+                if (status_lbl_) status_lbl_->setText(summary);
+                if (logger_) {
+                    if (failed > 0) logger_->warn(summary.toStdString());
+                    else logger_->success(summary.toStdString());
+                }
+            }, Qt::QueuedConnection);
+
     setWindowTitle(QString("%1 v%2").arg(kAppName, kAppVersion));
     app_icon_ = QIcon(":/icons/app_icon.ico");
     if (!app_icon_.isNull()) setWindowIcon(app_icon_);
@@ -621,6 +916,8 @@ MainWindow::MainWindow(nlohmann::json cfg, bool self_test_mode, QWidget* parent)
 }
 
 MainWindow::~MainWindow() {
+    if (alive_) alive_->store(false);
+    cancel_hover_preview();
     close_logger();
 }
 
@@ -724,6 +1021,8 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         return;
     }
     stop_flag_ = true;
+    if (alive_) alive_->store(false);
+    cancel_hover_preview();
     if (auto_sync_timer_) auto_sync_timer_->stop();
     if (countdown_timer_) countdown_timer_->stop();
     if (tray_) tray_->hide();
@@ -747,6 +1046,8 @@ void MainWindow::quit_application() {
     save_ui_state_now();
     really_quit_ = true;
     stop_flag_ = true;
+    if (alive_) alive_->store(false);
+    cancel_hover_preview();
     if (auto_sync_timer_) auto_sync_timer_->stop();
     if (countdown_timer_) countdown_timer_->stop();
     if (tray_) tray_->hide();
@@ -867,6 +1168,18 @@ void MainWindow::build_ui() {
     title_lbl->setStyleSheet("font-size: 19px; font-weight: 700; color: #f8fafc;");
     hdr->addWidget(title_lbl);
     hdr->addStretch(1);
+    download_btn_ = new QPushButton("Download", this);
+    download_btn_->setObjectName("PrimaryBtn");
+    download_btn_->setCursor(Qt::PointingHandCursor);
+    download_btn_->setToolTip("Save all checked files immediately to Default Save Path (no Save As dialog)");
+    download_btn_->setStyleSheet(
+        "QPushButton { background-color: #059669; color: #ffffff; border: 1px solid #10b981; "
+        "border-radius: 14px; padding: 5px 16px; font-weight: 700; } "
+        "QPushButton:hover { background-color: #10b981; } "
+        "QPushButton:disabled { background-color: #1e293b; color: #64748b; border-color: #334155; }");
+    download_btn_->setVisible(false);
+    connect(download_btn_, &QPushButton::clicked, this, &MainWindow::start_selected_download);
+    hdr->addWidget(download_btn_);
     sync_badge_ = new QPushButton("Auto-Sync: Off", this);
     sync_badge_->setCursor(Qt::PointingHandCursor);
     sync_badge_->setToolTip("Click to configure Background Auto-Sync & System Tray settings");
@@ -890,12 +1203,12 @@ void MainWindow::build_ui() {
         explorer_view_,
         "Filter chats or groups...",
         "Global search across ALL chats (filename, category, date, caption, categorized timestamp)...",
-        "Tip: Single-click a cell to inspect full text. Drag headers to reorder ('Serial number' stays locked). Click a header to sort. Right-click a header to show/hide columns. Double-click a file to open locally.");
+        "Tip: Hover a row for Mini-Viewer preview. Check boxes or use Ctrl+Click / Shift+Click / Ctrl+A to spawn the top-bar Download button. Single-click a cell for full text, double-click to open locally.");
     pending_tab_ = build_explorer_view(
         pending_view_,
         "Filter awaiting buckets...",
         "Search awaiting backup items (filename, bucket, category, date, caption)...",
-        "Tip: Shows items waiting for the next msgstore backup, orphaned media, or provisional [Live-Notif] matches — 100% accessible like Vault Explorer. Double-click to open locally or right-click to Assign to Chat.");
+        "Tip: 1:1 parity with Vault Explorer — hover for Mini-Viewer preview, check / Ctrl+Click / Shift+Click to Download directly into 'Awaiting Backup', double-click to open locally, or right-click to Assign to Chat.");
     contacts_tab_ = build_contacts_tab();
     settings_tab_ = build_settings_tab();
 
@@ -904,6 +1217,10 @@ void MainWindow::build_ui() {
     tabs_->addTab(pending_tab_, "Awaiting Backup (0)");
     tabs_->addTab(contacts_tab_, "Contacts && LID Mapper");
     tabs_->addTab(settings_tab_, "Settings && Google Drive");
+    connect(tabs_, &QTabWidget::currentChanged, this, [this](int) {
+        cancel_hover_preview();
+        update_download_button();
+    });
     main_lay->addWidget(tabs_, 1);
 }
 
@@ -1022,9 +1339,14 @@ QWidget* MainWindow::build_explorer_view(ExplorerView& view,
     view.table->verticalHeader()->setVisible(false);
     view.table->setAlternatingRowColors(true);
     view.table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    view.table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     view.table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     view.table->setSortingEnabled(true);
     view.table->setContextMenuPolicy(Qt::CustomContextMenu);
+    view.table->setMouseTracking(true);
+    view.table->viewport()->setMouseTracking(true);
+    view.table->installEventFilter(this);
+    view.table->viewport()->installEventFilter(this);
 
     connect(view.table, &QWidget::customContextMenuRequested, this, [this, &view](const QPoint& pos) {
         view_row_menu(view, pos);
@@ -1215,6 +1537,60 @@ QWidget* MainWindow::build_settings_tab() {
     fl_l->addWidget(btn_show_key, 1, 2);
     fl_l->addWidget(key_valid_lbl_, 1, 3);
     lay->addWidget(g_local);
+
+    // 3b. Hover Mini-Viewer & One-Click Download Settings
+    auto* g_ux = new QGroupBox("Hover Mini-Viewer && One-Click Download Settings", container);
+    auto* gl_ux = new QGridLayout(g_ux);
+    chk_hover_preview_enabled_ = new QCheckBox("Enable Hover Mini-Viewer popup on Vault Explorer && Awaiting Backup", g_ux);
+    chk_hover_preview_enabled_->setChecked(cfg_.value("hover_preview_enabled", true));
+
+    sp_hover_delay_ = new QSpinBox(g_ux);
+    sp_hover_delay_->setRange(50, 5000);
+    sp_hover_delay_->setSingleStep(50);
+    sp_hover_delay_->setValue(cfg_.value("hover_preview_delay_ms", 450));
+    sp_hover_delay_->setSuffix(" ms");
+    sp_hover_delay_->setMinimumHeight(32);
+
+    sp_hover_width_ = new QSpinBox(g_ux);
+    sp_hover_width_->setRange(220, 960);
+    sp_hover_width_->setSingleStep(20);
+    sp_hover_width_->setValue(cfg_.value("hover_preview_width", 360));
+    sp_hover_width_->setSuffix(" px");
+    sp_hover_width_->setMinimumHeight(32);
+
+    sp_hover_height_ = new QSpinBox(g_ux);
+    sp_hover_height_->setRange(180, 820);
+    sp_hover_height_->setSingleStep(20);
+    sp_hover_height_->setValue(cfg_.value("hover_preview_height", 320));
+    sp_hover_height_->setSuffix(" px");
+    sp_hover_height_->setMinimumHeight(32);
+
+    auto* hover_dim_row = new QHBoxLayout();
+    hover_dim_row->setSpacing(12);
+    hover_dim_row->addWidget(new QLabel("Spawn Delay:", g_ux));
+    hover_dim_row->addWidget(sp_hover_delay_);
+    hover_dim_row->addWidget(new QLabel("Width:", g_ux));
+    hover_dim_row->addWidget(sp_hover_width_);
+    hover_dim_row->addWidget(new QLabel("Height:", g_ux));
+    hover_dim_row->addWidget(sp_hover_height_);
+    hover_dim_row->addStretch(1);
+
+    ed_download_dir_ = new QLineEdit(QString::fromStdString(cfg_.value("default_download_dir", "")), g_ux);
+    ed_download_dir_->setPlaceholderText("Blank = ./saved_files inside WVS directory (saves immediately without Save As dialog)");
+    auto* btn_b_dl = new QPushButton("Browse...", g_ux);
+    connect(btn_b_dl, &QPushButton::clicked, this, &MainWindow::browse_download_dir);
+
+    chk_download_subfolders_ = new QCheckBox(
+        "Create sub-folders per Chat / Phone Number (or 'Awaiting Backup' for pending items) when downloading", g_ux);
+    chk_download_subfolders_->setChecked(cfg_.value("download_create_subfolders", true));
+
+    gl_ux->addWidget(chk_hover_preview_enabled_, 0, 0, 1, 3);
+    gl_ux->addLayout(hover_dim_row, 1, 0, 1, 3);
+    gl_ux->addWidget(new QLabel("Default Save Path:", g_ux), 2, 0);
+    gl_ux->addWidget(ed_download_dir_, 2, 1);
+    gl_ux->addWidget(btn_b_dl, 2, 2);
+    gl_ux->addWidget(chk_download_subfolders_, 3, 0, 1, 3);
+    lay->addWidget(g_ux);
 
     // 4. System Tray & Periodic Background Sync Scheduler
     auto* g_tray = new QGroupBox("System Tray && Periodic Background Sync Scheduler", container);
@@ -1613,7 +1989,9 @@ void MainWindow::populate_view_table(ExplorerView& view) {
         const QString dims = (row.width > 0 && row.height > 0) ? QString("%1x%2").arg(row.width).arg(row.height) : "";
         auto* serial_item = new SortableTableItem(QString::number(r + 1), r + 1, true);
         serial_item->setData(Qt::UserRole, r);
-        serial_item->setTextAlignment(Qt::AlignCenter);
+        serial_item->setFlags(serial_item->flags() | Qt::ItemIsUserCheckable);
+        serial_item->setCheckState(view.checked_keys.contains(row.file_key) ? Qt::Checked : Qt::Unchecked);
+        serial_item->setTextAlignment(Qt::AlignVCenter | Qt::AlignLeft);
         serial_item->setForeground(QColor("#94a3b8"));
 
         view.table->setItem(r, 0, serial_item);
@@ -1649,6 +2027,8 @@ void MainWindow::populate_view_table(ExplorerView& view) {
     renumber_serial_column(view.table);
     view.table->setSortingEnabled(true);
     view.restoring_layout = false;
+    sync_table_check_visuals(view);
+    update_download_button();
 }
 
 std::unique_ptr<CellDetailDialog> MainWindow::create_cell_detail_dialog(QTableWidget* table, int row_idx, int col_idx) {
@@ -1663,13 +2043,371 @@ std::unique_ptr<CellDetailDialog> MainWindow::create_cell_detail_dialog(QTableWi
 }
 
 void MainWindow::handle_cell_single_click(ExplorerView& view, int row_idx, int col_idx) {
-    if (!view.table || col_idx <= 0) return; // Skip locked Serial number column
+    if (suppress_next_cell_click_) {
+        suppress_next_cell_click_ = false;
+        return;
+    }
+    if (!view.table || col_idx <= 0) return; // Skip locked Serial number / checkbox column
     auto* it = view.table->item(row_idx, col_idx);
     if (!it || it->text().trimmed().isEmpty()) return;
     pending_click_table_ = view.table;
     pending_click_row_ = row_idx;
     pending_click_col_ = col_idx;
     if (cell_click_timer_) cell_click_timer_->start();
+}
+
+ExplorerView* MainWindow::active_explorer_view() {
+    if (!tabs_) return nullptr;
+    QWidget* cur = tabs_->currentWidget();
+    if (cur == explorer_tab_) return &explorer_view_;
+    if (cur == pending_tab_) return &pending_view_;
+    return nullptr;
+}
+
+const ExplorerView* MainWindow::active_explorer_view() const {
+    if (!tabs_) return nullptr;
+    QWidget* cur = tabs_->currentWidget();
+    if (cur == explorer_tab_) return &explorer_view_;
+    if (cur == pending_tab_) return &pending_view_;
+    return nullptr;
+}
+
+ExplorerView* MainWindow::view_for_table_or_viewport(QObject* obj) {
+    if (!obj) return nullptr;
+    if (explorer_view_.table && (obj == explorer_view_.table || obj == explorer_view_.table->viewport())) {
+        return &explorer_view_;
+    }
+    if (pending_view_.table && (obj == pending_view_.table || obj == pending_view_.table->viewport())) {
+        return &pending_view_;
+    }
+    return nullptr;
+}
+
+const SyncedFileRow* MainWindow::row_data_for_table_row(const ExplorerView& view, int row_idx) const {
+    if (!view.table || row_idx < 0 || row_idx >= view.table->rowCount()) return nullptr;
+    auto* it = view.table->item(row_idx, 0);
+    if (!it) return nullptr;
+    const int idx = it->data(Qt::UserRole).toInt();
+    if (idx < 0 || idx >= static_cast<int>(view.rows.size())) return nullptr;
+    return &view.rows[static_cast<size_t>(idx)];
+}
+
+void MainWindow::sync_table_check_visuals(ExplorerView& view) {
+    if (!view.table || view.updating_checks) return;
+    view.updating_checks = true;
+    const bool was_sorting = view.table->isSortingEnabled();
+    view.table->setSortingEnabled(false);
+    QItemSelectionModel* sm = view.table->selectionModel();
+    if (sm) sm->clearSelection();
+    for (int r = 0; r < view.table->rowCount(); ++r) {
+        auto* it = view.table->item(r, 0);
+        if (!it) continue;
+        const int idx = it->data(Qt::UserRole).toInt();
+        const bool checked = (idx >= 0 && idx < static_cast<int>(view.rows.size()) &&
+                              view.checked_keys.contains(view.rows[static_cast<size_t>(idx)].file_key));
+        it->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
+        if (checked && sm) {
+            const QModelIndex left = view.table->model()->index(r, 0);
+            const QModelIndex right = view.table->model()->index(r, view.table->columnCount() - 1);
+            sm->select(QItemSelection(left, right), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        }
+    }
+    view.table->setSortingEnabled(was_sorting);
+    view.updating_checks = false;
+}
+
+void MainWindow::handle_explorer_selection_click(ExplorerView& view, int row_idx, Qt::KeyboardModifiers mods, bool direct_checkbox) {
+    if (!view.table || row_idx < 0 || row_idx >= view.table->rowCount()) return;
+    const auto* clicked_row = row_data_for_table_row(view, row_idx);
+    if (!clicked_row) return;
+
+    const bool ctrl = (mods & Qt::ControlModifier) != 0;
+    const bool shift = (mods & Qt::ShiftModifier) != 0;
+
+    if (shift) {
+        const int anchor = (view.anchor_row >= 0 && view.anchor_row < view.table->rowCount()) ? view.anchor_row : 0;
+        const int lo = std::min(anchor, row_idx);
+        const int hi = std::max(anchor, row_idx);
+        if (!ctrl) {
+            view.checked_keys.clear();
+        }
+        for (int r = lo; r <= hi; ++r) {
+            if (const auto* rr = row_data_for_table_row(view, r)) {
+                view.checked_keys.insert(rr->file_key);
+            }
+        }
+        if (view.anchor_row < 0) view.anchor_row = anchor;
+    } else if (ctrl || direct_checkbox) {
+        if (view.checked_keys.contains(clicked_row->file_key)) {
+            view.checked_keys.erase(clicked_row->file_key);
+        } else {
+            view.checked_keys.insert(clicked_row->file_key);
+        }
+        view.anchor_row = row_idx;
+    } else {
+        view.anchor_row = row_idx;
+        return;
+    }
+
+    sync_table_check_visuals(view);
+    update_download_button();
+}
+
+void MainWindow::select_all_rows(ExplorerView& view) {
+    if (!view.table) return;
+    for (int r = 0; r < view.table->rowCount(); ++r) {
+        if (const auto* rr = row_data_for_table_row(view, r)) {
+            view.checked_keys.insert(rr->file_key);
+        }
+    }
+    if (view.table->rowCount() > 0 && view.anchor_row < 0) view.anchor_row = 0;
+    sync_table_check_visuals(view);
+    update_download_button();
+}
+
+void MainWindow::clear_checked_rows(ExplorerView& view) {
+    view.checked_keys.clear();
+    view.anchor_row = -1;
+    sync_table_check_visuals(view);
+    update_download_button();
+}
+
+void MainWindow::update_download_button() {
+    if (!download_btn_) return;
+    const ExplorerView* active = active_explorer_view();
+    if (!active) {
+        download_btn_->setVisible(false);
+        return;
+    }
+    int count = 0;
+    if (active->table) {
+        for (int r = 0; r < active->table->rowCount(); ++r) {
+            if (const auto* rr = row_data_for_table_row(*active, r)) {
+                if (active->checked_keys.contains(rr->file_key)) ++count;
+            }
+        }
+    }
+    if (count <= 0 && !download_running_.load()) {
+        download_btn_->setVisible(false);
+        return;
+    }
+    download_btn_->setVisible(true);
+    download_btn_->setEnabled(!download_running_.load());
+    if (!download_running_.load()) {
+        download_btn_->setText(QString("Download (%1)").arg(count));
+    }
+}
+
+void MainWindow::start_selected_download() {
+    ExplorerView* active = active_explorer_view();
+    if (!active || !active->table) return;
+    std::vector<SyncedFileRow> selected;
+    for (int r = 0; r < active->table->rowCount(); ++r) {
+        if (const auto* rr = row_data_for_table_row(*active, r)) {
+            if (active->checked_keys.contains(rr->file_key)) {
+                selected.push_back(*rr);
+            }
+        }
+    }
+    if (selected.empty()) {
+        update_download_button();
+        return;
+    }
+    if (download_running_.exchange(true)) return;
+    save_settings_from_ui(true, false);
+    if (download_btn_) {
+        download_btn_->setEnabled(false);
+        download_btn_->setText(QString("Downloading 0/%1...").arg(selected.size()));
+    }
+    const auto cfg_copy = cfg_;
+    const auto target_root = get_default_download_dir(cfg_copy);
+    auto alive = alive_;
+    auto log = logger_;
+    if (log) {
+        log->info("Starting one-click download of " + std::to_string(selected.size()) +
+                  " selected file(s) to " + target_root.string() +
+                  (cfg_copy.value("download_create_subfolders", true) ? " (sub-folders enabled)" : " (flat folder)"));
+    }
+
+    std::thread([this, alive, log, cfg_copy, target_root, items = std::move(selected)]() {
+        int saved = 0;
+        int failed = 0;
+        const int total = static_cast<int>(items.size());
+        for (int i = 0; i < total; ++i) {
+            if (alive && !alive->load()) return;
+            const auto& row = items[static_cast<size_t>(i)];
+            if (alive && alive->load()) {
+                emit download_progress_emitted(i + 1, total, QString::fromStdString(row.file_name));
+            }
+            try {
+                const auto dest = save_vault_file_to_downloads(cfg_copy, row);
+                ++saved;
+                if (log) log->debug("Saved file -> " + dest.string());
+            } catch (const std::exception& exc) {
+                ++failed;
+                if (log) log->error("Download failed for '" + row.file_name + "': " + exc.what());
+            }
+        }
+        if (alive && alive->load()) {
+            emit download_finished_emitted(saved, failed, QString::fromStdString(target_root.string()));
+        }
+    }).detach();
+}
+
+void MainWindow::show_hover_preview_for_row(ExplorerView& view, int row_idx, const QPoint& global_pos) {
+    if (!hover_viewer_ || !cfg_.value("hover_preview_enabled", true)) return;
+    const auto* row = row_data_for_table_row(view, row_idx);
+    if (!row) return;
+
+    hover_viewer_->set_dimensions(cfg_.value("hover_preview_width", 360),
+                                  cfg_.value("hover_preview_height", 320));
+
+    const auto local_file = find_existing_local_or_cached_file(cfg_, *row);
+    const bool want_remote = local_file.empty() &&
+                             is_previewable_image_file(row->file_name, row->mime_type) &&
+                             !row->drive_file_id.empty() &&
+                             build_gdrive_client(cfg_).is_authorized();
+
+    ++hover_generation_;
+    const std::uint64_t gen = hover_generation_;
+    hover_view_ = &view;
+    hover_row_ = row_idx;
+    hover_file_key_ = row->file_key;
+    hover_global_pos_ = global_pos;
+
+    hover_viewer_->show_for_row(*row, local_file, want_remote, global_pos);
+
+    if (want_remote) {
+        const auto cfg_copy = cfg_;
+        const std::string fid = row->drive_file_id;
+        const std::string fn = row->file_name;
+        const std::string fk = row->file_key;
+        auto alive = alive_;
+        std::thread([this, alive, gen, cfg_copy, fid, fn, fk]() {
+            try {
+                const auto p = download_drive_file_for_preview(cfg_copy, fid, fn);
+                if (alive && alive->load()) {
+                    emit hover_preview_ready_emitted(gen, QString::fromStdString(fk), QString::fromStdString(p.string()));
+                }
+            } catch (const std::exception& exc) {
+                if (alive && alive->load()) {
+                    emit hover_preview_failed_emitted(gen, QString::fromStdString(fk), QString::fromUtf8(exc.what()));
+                }
+            }
+        }).detach();
+    }
+}
+
+void MainWindow::cancel_hover_preview() {
+    if (hover_timer_) hover_timer_->stop();
+    ++hover_generation_;
+    hover_view_ = nullptr;
+    hover_row_ = -1;
+    hover_file_key_.clear();
+    if (hover_viewer_) hover_viewer_->hide();
+}
+
+void MainWindow::apply_explorer_selection_click(bool pending_tab, int row_idx, Qt::KeyboardModifiers mods, bool direct_checkbox) {
+    handle_explorer_selection_click(pending_tab ? pending_view_ : explorer_view_, row_idx, mods, direct_checkbox);
+}
+
+void MainWindow::select_all_in_view(bool pending_tab) {
+    select_all_rows(pending_tab ? pending_view_ : explorer_view_);
+}
+
+void MainWindow::clear_selection_in_view(bool pending_tab) {
+    clear_checked_rows(pending_tab ? pending_view_ : explorer_view_);
+}
+
+int MainWindow::checked_count_in_view(bool pending_tab) const {
+    const auto& v = pending_tab ? pending_view_ : explorer_view_;
+    return static_cast<int>(v.checked_keys.size());
+}
+
+void MainWindow::trigger_hover_preview_now(bool pending_tab, int row_idx, const QPoint& global_pos) {
+    show_hover_preview_for_row(pending_tab ? pending_view_ : explorer_view_, row_idx, global_pos);
+}
+
+void MainWindow::hide_hover_preview() {
+    cancel_hover_preview();
+}
+
+bool MainWindow::eventFilter(QObject* obj, QEvent* event) {
+    ExplorerView* view = view_for_table_or_viewport(obj);
+    if (!view || !view->table) return QMainWindow::eventFilter(obj, event);
+
+    if (obj == view->table->viewport()) {
+        if (event->type() == QEvent::MouseMove) {
+            if (cfg_.value("hover_preview_enabled", true)) {
+                auto* me = static_cast<QMouseEvent*>(event);
+                const QModelIndex mi = view->table->indexAt(me->pos());
+                if (mi.isValid()) {
+                    const int r = mi.row();
+                    const auto* rd = row_data_for_table_row(*view, r);
+                    const std::string fk = rd ? rd->file_key : std::string{};
+                    if (view != hover_view_ || r != hover_row_ || fk != hover_file_key_) {
+                        if (hover_viewer_) hover_viewer_->hide();
+                        hover_view_ = view;
+                        hover_row_ = r;
+                        hover_file_key_ = fk;
+                        hover_global_pos_ = me->globalPosition().toPoint();
+                        if (hover_timer_) {
+                            hover_timer_->start(std::clamp(cfg_.value("hover_preview_delay_ms", 450), 50, 5000));
+                        }
+                    } else {
+                        hover_global_pos_ = me->globalPosition().toPoint();
+                    }
+                } else {
+                    cancel_hover_preview();
+                }
+            }
+        } else if (event->type() == QEvent::Leave || event->type() == QEvent::Wheel || event->type() == QEvent::Hide) {
+            cancel_hover_preview();
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            cancel_hover_preview();
+            auto* me = static_cast<QMouseEvent*>(event);
+            if (me->button() == Qt::LeftButton) {
+                const QModelIndex mi = view->table->indexAt(me->pos());
+                if (mi.isValid()) {
+                    const int r = mi.row();
+                    const int c = mi.column();
+                    const Qt::KeyboardModifiers mods = me->modifiers();
+                    const bool has_ctrl = (mods & Qt::ControlModifier) != 0;
+                    const bool has_shift = (mods & Qt::ShiftModifier) != 0;
+                    if (c == 0 || has_ctrl || has_shift) {
+                        if (cell_click_timer_) cell_click_timer_->stop();
+                        pending_click_table_ = nullptr;
+                        suppress_next_cell_click_ = true;
+                        handle_explorer_selection_click(*view, r, mods, c == 0);
+                        view->table->setFocus();
+                        return true;
+                    } else {
+                        suppress_next_cell_click_ = false;
+                        view->anchor_row = r;
+                    }
+                }
+            }
+        }
+    } else if (obj == view->table) {
+        if (event->type() == QEvent::KeyPress) {
+            auto* ke = static_cast<QKeyEvent*>(event);
+            if ((ke->modifiers() & Qt::ControlModifier) && ke->key() == Qt::Key_A) {
+                cancel_hover_preview();
+                select_all_rows(*view);
+                return true;
+            }
+            if (ke->key() == Qt::Key_Escape) {
+                cancel_hover_preview();
+                if (!view->checked_keys.empty()) {
+                    clear_checked_rows(*view);
+                    return true;
+                }
+            }
+        } else if (event->type() == QEvent::Leave || event->type() == QEvent::Hide) {
+            cancel_hover_preview();
+        }
+    }
+    return QMainWindow::eventFilter(obj, event);
 }
 
 void MainWindow::show_cell_detail_popup(QTableWidget* table, int row_idx, int col_idx) {
@@ -1701,12 +2439,17 @@ void MainWindow::open_explorer_row_local(const SyncedFileRow& row) {
     status_lbl_->setText(QString("Fetching '%1' from Google Drive to open locally...").arg(QString::fromStdString(row.file_name)));
     logger_->info("Fetching '" + row.file_name + "' (Drive ID: " + row.drive_file_id + ") to open locally...");
     auto cfg_copy = cfg_;
-    std::thread([this, cfg_copy, fid = row.drive_file_id, fn = row.file_name]() {
+    auto alive = alive_;
+    std::thread([this, alive, cfg_copy, fid = row.drive_file_id, fn = row.file_name]() {
         try {
             const auto p = download_drive_file_for_preview(cfg_copy, fid, fn);
-            emit preview_ready_emitted(QString::fromStdString(fid), QString::fromStdString(p.string()));
+            if (alive && alive->load()) {
+                emit preview_ready_emitted(QString::fromStdString(fid), QString::fromStdString(p.string()));
+            }
         } catch (const std::exception& exc) {
-            emit preview_failed_emitted(QString::fromStdString(fid), QString::fromUtf8(exc.what()));
+            if (alive && alive->load()) {
+                emit preview_failed_emitted(QString::fromStdString(fid), QString::fromUtf8(exc.what()));
+            }
         }
     }).detach();
 }
@@ -1737,14 +2480,26 @@ void MainWindow::view_row_menu(ExplorerView& view, const QPoint& pos) {
         a_cell = menu.addAction("View Full Cell Detail...");
         menu.addSeparator();
     }
+    QAction* a_dl_sel = nullptr;
+    if (!view.checked_keys.empty()) {
+        a_dl_sel = menu.addAction(QString("Download Selected Files (%1)").arg(view.checked_keys.size()));
+    }
     QAction* a_dl = menu.addAction("Open Locally (Fetch from Google Drive)");
     QAction* a_open = menu.addAction("Open in Google Drive (Browser)");
     QAction* a_copy = menu.addAction("Copy Google Drive Link");
+    menu.addSeparator();
+    QAction* a_sel_all = menu.addAction("Select All (Ctrl+A)");
+    QAction* a_clear_sel = nullptr;
+    if (!view.checked_keys.empty()) {
+        a_clear_sel = menu.addAction("Clear Selection (Esc)");
+    }
     menu.addSeparator();
     QAction* a_assign = menu.addAction("Assign to Chat...");
     QAction* chosen = menu.exec(view.table->viewport()->mapToGlobal(pos));
     if (a_cell && chosen == a_cell) {
         show_cell_detail_popup(view.table, r, c);
+    } else if (a_dl_sel && chosen == a_dl_sel) {
+        start_selected_download();
     } else if (chosen == a_dl) {
         open_explorer_row_local(row);
     } else if (chosen == a_open && !url.empty()) {
@@ -1752,6 +2507,10 @@ void MainWindow::view_row_menu(ExplorerView& view, const QPoint& pos) {
     } else if (chosen == a_copy && !url.empty()) {
         QApplication::clipboard()->setText(QString::fromStdString(url));
         logger_->info("Copied Google Drive link to clipboard.");
+    } else if (chosen == a_sel_all) {
+        select_all_rows(view);
+    } else if (a_clear_sel && chosen == a_clear_sel) {
+        clear_checked_rows(view);
     } else if (chosen == a_assign) {
         assign_row_to_chat(row);
     }
@@ -1925,6 +2684,12 @@ void MainWindow::import_config_json() {
             save_config(cfg_);
             ed_key_hex_->setText(QString::fromStdString(cfg_.value("crypt15_key_hex", "")));
             ed_cache_dir_->setText(QString::fromStdString(cfg_.value("local_cache_dir", "")));
+            if (ed_download_dir_) ed_download_dir_->setText(QString::fromStdString(cfg_.value("default_download_dir", "")));
+            if (chk_download_subfolders_) chk_download_subfolders_->setChecked(cfg_.value("download_create_subfolders", true));
+            if (chk_hover_preview_enabled_) chk_hover_preview_enabled_->setChecked(cfg_.value("hover_preview_enabled", true));
+            if (sp_hover_delay_) sp_hover_delay_->setValue(cfg_.value("hover_preview_delay_ms", 450));
+            if (sp_hover_width_) sp_hover_width_->setValue(cfg_.value("hover_preview_width", 360));
+            if (sp_hover_height_) sp_hover_height_->setValue(cfg_.value("hover_preview_height", 320));
             logger_->success("Imported config.json settings.");
         }
     } catch (const std::exception& exc) {
@@ -1935,6 +2700,11 @@ void MainWindow::import_config_json() {
 void MainWindow::browse_local_cache() {
     const QString d = QFileDialog::getExistingDirectory(this, "Select Local Cache Directory");
     if (!d.isEmpty()) ed_cache_dir_->setText(QDir::toNativeSeparators(d));
+}
+
+void MainWindow::browse_download_dir() {
+    const QString d = QFileDialog::getExistingDirectory(this, "Select Default Download Save Path");
+    if (!d.isEmpty() && ed_download_dir_) ed_download_dir_->setText(QDir::toNativeSeparators(d));
 }
 
 void MainWindow::browse_drive_folder() {
@@ -1959,7 +2729,8 @@ void MainWindow::authorize_gdrive() {
     btn_authorize_->setEnabled(false);
     auth_status_lbl_->setText("Waiting for browser authorization...");
     auto cfg_copy = cfg_;
-    std::thread([this, cfg_copy]() {
+    auto alive = alive_;
+    std::thread([this, alive, cfg_copy]() {
         try {
             auto client = build_gdrive_client(cfg_copy);
             const auto about = client.authorize_interactive(180);
@@ -1967,9 +2738,9 @@ void MainWindow::authorize_gdrive() {
             if (about.contains("user") && about["user"].is_object()) {
                 email = about["user"].value("emailAddress", about["user"].value("displayName", "Connected"));
             }
-            emit auth_finished_emitted(QString::fromStdString(email));
+            if (alive && alive->load()) emit auth_finished_emitted(QString::fromStdString(email));
         } catch (const std::exception& exc) {
-            emit auth_failed_emitted(QString::fromUtf8(exc.what()));
+            if (alive && alive->load()) emit auth_failed_emitted(QString::fromUtf8(exc.what()));
         }
     }).detach();
 }
@@ -1995,6 +2766,16 @@ void MainWindow::save_settings_from_ui(bool silent, bool reset_timer) {
     cfg_.erase("gdrive_vault_folder_name");
     cfg_["local_cache_dir"] = ed_cache_dir_->text().trimmed().toStdString();
     cfg_["crypt15_key_hex"] = ed_key_hex_->text().trimmed().toStdString();
+    if (chk_hover_preview_enabled_) cfg_["hover_preview_enabled"] = chk_hover_preview_enabled_->isChecked();
+    if (sp_hover_delay_) cfg_["hover_preview_delay_ms"] = sp_hover_delay_->value();
+    if (sp_hover_width_) cfg_["hover_preview_width"] = sp_hover_width_->value();
+    if (sp_hover_height_) cfg_["hover_preview_height"] = sp_hover_height_->value();
+    if (ed_download_dir_) cfg_["default_download_dir"] = ed_download_dir_->text().trimmed().toStdString();
+    if (chk_download_subfolders_) cfg_["download_create_subfolders"] = chk_download_subfolders_->isChecked();
+    if (hover_viewer_) {
+        hover_viewer_->set_dimensions(cfg_.value("hover_preview_width", 360),
+                                      cfg_.value("hover_preview_height", 320));
+    }
     cfg_["sync_media"] = chk_media_->isChecked();
     cfg_["sync_databases"] = chk_dbs_->isChecked();
     cfg_["sync_wa_db"] = chk_wa_->isChecked();
@@ -2033,18 +2814,26 @@ void MainWindow::start_sync() {
     eta_label_->setText("ETA: calculating...");
     update_sync_countdown();
     auto cfg_copy = cfg_;
-    std::thread([this, cfg_copy]() {
+    auto alive = alive_;
+    auto log = logger_;
+    std::thread([this, alive, log, cfg_copy]() {
         try {
             const auto res = index_google_drive_master(
                 cfg_copy,
-                logger_.get(),
-                [this](int d, int t, const std::string& msg, double eta) {
-                    emit sync_progress_emitted(d, t, QString::fromStdString(msg), eta);
+                log.get(),
+                [this, alive](int d, int t, const std::string& msg, double eta) {
+                    if (alive && alive->load()) {
+                        emit sync_progress_emitted(d, t, QString::fromStdString(msg), eta);
+                    }
                 },
                 &stop_flag_);
-            emit sync_finished_emitted(res.cancelled, res.indexed, res.unchanged, res.errors);
+            if (alive && alive->load()) {
+                emit sync_finished_emitted(res.cancelled, res.indexed, res.unchanged, res.errors);
+            }
         } catch (const std::exception& exc) {
-            emit sync_failed_emitted(QString::fromUtf8(exc.what()));
+            if (alive && alive->load()) {
+                emit sync_failed_emitted(QString::fromUtf8(exc.what()));
+            }
         }
     }).detach();
 }
@@ -2055,12 +2844,14 @@ void MainWindow::start_recategorize() {
     stop_flag_ = false;
     btn_refile_->setEnabled(false);
     auto cfg_copy = cfg_;
-    std::thread([this, cfg_copy]() {
+    auto alive = alive_;
+    auto log = logger_;
+    std::thread([this, alive, log, cfg_copy]() {
         try {
-            const int moved = reresolve_pending_metadata(cfg_copy, logger_.get(), &stop_flag_);
-            emit refile_finished_emitted(moved);
+            const int moved = reresolve_pending_metadata(cfg_copy, log.get(), &stop_flag_);
+            if (alive && alive->load()) emit refile_finished_emitted(moved);
         } catch (const std::exception& exc) {
-            emit refile_failed_emitted(QString::fromUtf8(exc.what()));
+            if (alive && alive->load()) emit refile_failed_emitted(QString::fromUtf8(exc.what()));
         }
     }).detach();
 }
