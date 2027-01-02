@@ -2634,18 +2634,41 @@ def _extract_torrent_surfaces(torrent_name):
     )
     if _m_head_sea and len(_m_head_sea.group(1).strip()) >= 3:
         _add_seg(_m_head_sea.group(1).strip())
+    # Also handle mid-title season markers (e.g. "re zero season 2 starting life in another world")
+    _mid_sea_clean = re.sub(
+        r'\s+(?:season\s+\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+(?:season|stage))(?=\s+\S)',
+        ' ',
+        core_head_norm,
+    )
+    if _mid_sea_clean != core_head_norm and len(_mid_sea_clean.strip()) >= 5:
+        _add_seg(" ".join(_mid_sea_clean.split()))
     for part in re.split(r'\s*(?:/|\|)\s*', head_raw):
         _add_seg(_normalize_title_text(part))
     _paren_meta_re = re.compile(
-        r'(?:\s*,\s*(?:multi[-\s]?subs?|multi[-\s]?audio|dual[-\s]?audio|eng[-\s]?sub(?:s)?|uncensored|weekly|batch|bd|web(?:rip|-dl)?|raw|subbed|dubbed))+$',
+        r'(?:\s*,\s*(?:multi[-\s]?subs?|multi[-\s]?audio|dual[-\s]?audio|eng[-\s]?sub(?:s)?|english[-\s]?sub(?:s)?|uncensored|weekly|batch|bd|web(?:rip|-dl)?|raw|subbed|dubbed))+$',
         re.IGNORECASE,
     )
-    for pm in _PAREN_SEGMENT_RE.finditer(core_raw):
+    _pure_tech_paren_re = re.compile(
+        r'^(?:1080p|720p|480p|2160p|4k|multi[-\s]?subs?|multi[-\s]?audio|dual[-\s]?audio|eng(?:lish)?[-\s]?sub(?:s)?|'
+        r'uncensored|weekly|batch|bd(?:rip)?|web(?:rip|-dl)?|raw|subbed|dubbed|hevc|x264|x265|av1|aac|flac|opus|'
+        r'vol\.?\s*\d+(?:\s*[-~]\s*\d+)?|\d{1,4}\s*[-~]\s*\d{1,4}|(?:19[89]\d|20[0-3]\d)|s0?\d{1,2}(?:v\d+)?)(?:\s*,\s*(?:1080p|720p|480p|2160p|4k|multi[-\s]?subs?|multi[-\s]?audio|dual[-\s]?audio|eng(?:lish)?[-\s]?sub(?:s)?|uncensored|weekly|batch|bd(?:rip)?|web(?:rip|-dl)?|raw|subbed|dubbed))*$',
+        re.IGNORECASE,
+    )
+    for pm in _PAREN_SEGMENT_RE.finditer(s_no_lead):
         raw_p = pm.group(1).strip()
-        _add_seg(_normalize_title_text(raw_p))
+        if not raw_p or _pure_tech_paren_re.match(raw_p):
+            continue
         cleaned_p = _paren_meta_re.sub("", raw_p).strip()
-        if cleaned_p and cleaned_p != raw_p:
-            _add_seg(_normalize_title_text(cleaned_p))
+        if cleaned_p and not _pure_tech_paren_re.match(cleaned_p):
+            for sub_p in re.split(r'\s*(?:/|\|)\s*', cleaned_p):
+                sub_p = sub_p.strip()
+                if sub_p and not _pure_tech_paren_re.match(sub_p):
+                    _add_seg(_normalize_title_text(sub_p))
+        elif not _TECH_BRACKET_RE.fullmatch("(" + raw_p + ")"):
+            for sub_p in re.split(r'\s*(?:/|\|)\s*', raw_p):
+                sub_p = sub_p.strip()
+                if sub_p and not _pure_tech_paren_re.match(sub_p):
+                    _add_seg(_normalize_title_text(sub_p))
 
     return core_head_norm, core_norm, full_norm, segments
 
@@ -3063,6 +3086,55 @@ class AniListTitleMatcher(object):
             else:
                 store[key].update(seasons)
 
+        # v4.8.2: Derive chronological season depth from AniList PREQUEL relation chains
+        # so arc-named sequels (e.g. Tokyo Revengers: Santen Sensou-hen -> S04, Diamond no Ace: Act II S2 -> S04)
+        # automatically inherit their root franchise title at the exact TVDB season depth.
+        _ent_by_id = {}
+        for ent in structured_entries:
+            eid = ent.get("id")
+            if isinstance(eid, int) and eid > 0:
+                _ent_by_id[eid] = ent
+        _prequel_of = {}
+        for eid, ent in _ent_by_id.items():
+            for rel in (ent.get("relations") or ()):
+                if isinstance(rel, dict) and str(rel.get("type") or "").upper() == "PREQUEL":
+                    pid = rel.get("id")
+                    if isinstance(pid, int) and pid > 0 and pid != eid:
+                        _prequel_of[eid] = (pid, rel.get("romaji") or "", rel.get("english") or "")
+                        break
+        _depth_memo = {}
+        def _chain_depth_and_root(eid):
+            if eid in _depth_memo:
+                return _depth_memo[eid]
+            seen = set()
+            cur = eid
+            depth = 1
+            root_titles = []
+            while cur in _prequel_of and cur not in seen and depth < 12:
+                seen.add(cur)
+                pid, prom, peng = _prequel_of[cur]
+                depth += 1
+                if pid in _ent_by_id:
+                    cur = pid
+                else:
+                    root_titles = [t for t in (prom, peng) if t]
+                    cur = pid
+                    break
+            if not root_titles and cur in _ent_by_id and cur != eid:
+                root_titles = list(_ent_by_id[cur].get("titles") or ())[:3]
+            res = (depth, root_titles)
+            _depth_memo[eid] = res
+            return res
+
+        for eid, ent in _ent_by_id.items():
+            if eid not in _prequel_of:
+                continue
+            depth, root_titles = _chain_depth_and_root(eid)
+            if depth < 2 or not root_titles:
+                continue
+            ent["chain_season"] = depth
+            ent["chain_root_titles"] = root_titles
+
         # Count how many distinct anime entries share each extracted prefix per season bucket
         # (so S1 + S2 of the SAME franchise do not block each other, while two distinct S1 shows stay blocked)
         prefix_entry_count = {}
@@ -3138,7 +3210,6 @@ class AniListTitleMatcher(object):
                             if (
                                 (":" in raw or "：" in raw or "~" in raw or "～" in raw or "・" in raw)
                                 and (len(variant.split()) >= 4 or len(variant) >= 20)
-                                and (eff_seasons is None or eff_seasons == {1})
                             ):
                                 self._subtitled_variants.add(variant)
                             if is_new:
@@ -3179,6 +3250,40 @@ class AniListTitleMatcher(object):
                             prc = _romaji_canonical(pre)
                             if prc and len(prc) >= 4 and prc not in self._prefix_romaji_exact:
                                 self._prefix_romaji_exact[prc] = (pre, None if ent_seasons is None else set(ent_seasons))
+
+        # Index PREQUEL-chain franchise root titles at their exact chronological season depth
+        for ent in structured_entries:
+            c_depth = ent.get("chain_season")
+            c_roots = ent.get("chain_root_titles") or ()
+            if not c_depth or c_depth < 2 or not c_roots:
+                continue
+            ent_part = ent.get("part")
+            ent_id_int = int(ent["id"]) if isinstance(ent.get("id"), int) else 0
+            ent_rank = (_STATUS_PRIORITY.get(ent.get("status") or "", 0), ent_part or 0, ent_id_int)
+            meta_tag = "id={0}, {1}".format(ent["id"], ent["status"]) if ent.get("status") else "id={0}".format(ent["id"])
+            c_seasons = {c_depth}
+            for rtitle in c_roots:
+                rn = _normalize_title_text(rtitle)
+                if not rn or _has_cjk(rn) or len(rn) < 5 or rn in self._blocklist_norm:
+                    continue
+                if _extract_season_number_from_title(rn) is not None:
+                    continue
+                # Strip colon subtitle on root if root itself had one
+                rbase = _normalize_title_text(_SUBTITLE_SPLIT_RE.split(str(rtitle), maxsplit=1)[0])
+                for cand_r in dict.fromkeys([rn, rbase]):
+                    if not cand_r or len(cand_r) < 5 or cand_r in self._blocklist_norm:
+                        continue
+                    if " " not in cand_r:
+                        _merge_seasons(self._latin_short, cand_r, c_seasons)
+                    else:
+                        _merge_seasons(self._latin_terms, cand_r, c_seasons)
+                        rc_comp = cand_r.replace(" ", "")
+                        if len(rc_comp) >= 5 and rc_comp in self._latin_compact:
+                            old_v, old_s = self._latin_compact[rc_comp]
+                            if old_s is not None:
+                                old_s.update(c_seasons)
+                    if meta_tag:
+                        self._variant_entries.setdefault(cand_r, []).append((c_seasons, ent_part, ent_rank, meta_tag))
 
         self._latin_terms_list = sorted(
             [(" " + v + " ", v, s) for v, s in self._latin_terms.items()],
